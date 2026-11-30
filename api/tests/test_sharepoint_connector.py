@@ -623,10 +623,7 @@ async def test_sharepoint_search_sort_modified_and_date_window(tmp_path, monkeyp
     assert [hit["name"] for hit in response.json()["hits"]] == ["Recent.docx"]
 
 
-@pytest.mark.parametrize("sorted_response_empty", [False, True])
-async def test_sharepoint_modified_sort_keeps_new_matches_and_pages_global_order(
-    tmp_path, monkeypatch, sorted_response_empty
-):
+async def test_sharepoint_modified_sort_keeps_new_matches_and_pages_global_order(tmp_path, monkeypatch):
     requests: list[dict] = []
     old = _hit(_resource("01OLD", "Old.txt", modified="2026-11-06T14:00:00Z"))
     new = _hit(_resource("02NEW", "New.txt", modified="2026-11-13T14:00:00Z"))
@@ -635,10 +632,12 @@ async def test_sharepoint_modified_sort_keeps_new_matches_and_pages_global_order
         if request.url.path.endswith("/search/query"):
             sent = json.loads(request.content)["requests"][0]
             requests.append(sent)
-            # Observed Graph failure: adding sortProperties drops new matches,
-            # including a false empty result when only new files match.
+            # Models the observed Graph failure, which the Hub avoids by never
+            # sending sortProperties (asserted below): the sorted path drops new
+            # matches, in the worst case all of them. Reintroducing the sort would
+            # also make the first page miss 02NEW.
             if "sortProperties" in sent:
-                hits = [] if sorted_response_empty else [old]
+                hits = [old]
             else:
                 hits = [old, new]  # relevance order differs from chronology
             return Response(200, json=_search_response(hits, total=len(hits)))

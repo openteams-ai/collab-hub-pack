@@ -21,13 +21,14 @@ name: npm Dependency Audit
 # or a package no longer reported) only warns on PRs and pushes, as it follows
 # from the calendar or a change upstream, not from the PR; the weekly run fails
 # on it (--strict), so it is reviewed or removed rather than left to cover the
-# advisory if it ever returns. A manual run is strict too, so the weekly
-# check can be re-run by hand after fixing an entry. An entry expiring within 7 days warns on every
-# run, so the review is seen coming.
+# advisory if it ever returns. A manual run is strict too, so the weekly check
+# can be re-run by hand after fixing an entry. An entry expiring within 7 days
+# warns on every run, so the review is seen coming.
 #
 # GitHub emails a scheduled run's failure only to whoever last edited the cron
-# line below. The owner of the weekly run, who watches this workflow's runs in
-# the Actions tab, is @CAM-Gerlach; update this and README.md if that changes.
+# line below, so a failed weekly run also opens an issue (the `report` job),
+# assigned to the weekly run's owner, @CAM-Gerlach; update REPORT_ASSIGNEE
+# below and README.md if that changes.
 #
 # The release itself never audits (semantic-release.yml installs with
 # --no-audit), so an advisory in the release tooling fails PRs here but never
@@ -135,3 +136,142 @@ jobs:
         run: |
           echo "npm projects: ${PROJECTS}; npm audits: ${AUDITS}"
           [[ "${PROJECTS}" == success && "${AUDITS}" == success ]]
+
+  # GitHub emails a failed scheduled run only to whoever last edited its cron
+  # line, so a failed weekly run opens an issue, assigned to the run's owner, or,
+  # while one is open, comments on it; it is closed by the PR that fixes it, or
+  # by hand. Only the weekly run: a manual one is watched by whoever started it.
+  # The only job with a write token, scoped to issues; it checks out nothing and
+  # runs no code from the repository, and a scheduled run is always main's.
+  report:
+    name: Report the weekly failure
+    needs: result
+    if: ${{ !cancelled() && github.event_name == 'schedule' && needs.result.result == 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read   # the run's jobs and their logs
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TITLE_PREFIX: Weekly npm audit failed
+      REPORT_ASSIGNEE: CAM-Gerlach
+      REPORT_LABEL: security
+      # The organization's Priority issue field (GET /orgs/openteams-ai/issue-fields).
+      PRIORITY_FIELD_ID: "34056206"
+      PRIORITY: Urgent
+    steps:
+      - name: Open or update the issue
+        run: |
+          set -euo pipefail
+          repo_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          run_url="${repo_url}/actions/runs/${GITHUB_RUN_ID}"
+          today="$(date -u +%F)"
+
+          # Gathering the details below never stops the report: whatever cannot
+          # be read is left to the run's log, and the issue says so.
+
+          # Each job that did not pass, with the check's FAIL [...]: and error:
+          # lines from its log (and a failed unit test's FAIL: and ERROR: lines).
+          # A job's log can be read once the job is done, though this run is not.
+          jobs_listed=1
+          if ! failed_jobs="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" \
+            --jq '.jobs[] | select(.status == "completed" and .conclusion != "success" and .conclusion != "skipped" and .name != "npm audit") | [.id, .conclusion, .name] | @tsv')"; then
+            failed_jobs=""
+            jobs_listed=""
+          fi
+          details=""
+          reported=""     # every line found, to choose the fixes below
+          unexplained=""  # set by a failure that is none of the check's known ones
+          budget=40000    # characters of log lines in all, well within an issue's 65,536
+          while IFS=$'\t' read -r job_id conclusion name; do
+            [[ -n "${job_id}" ]] || continue
+            output="$( (gh api "repos/${GITHUB_REPOSITORY}/actions/jobs/${job_id}/logs" || true) \
+              | sed -nE 's/^[0-9]{4}-[0-9T:.-]+Z ((FAIL( \[[a-z-]+\])?|ERROR|error): .*)$/\1/p' \
+              | cut -c1-500 | head -n 40 || true)"
+            if (( ${#output} > budget )); then
+              output="${output:0:budget}"$'\n… (cut short; see the run)'
+            fi
+            budget=$(( budget > ${#output} ? budget - ${#output} : 0 ))
+            details+=$'\n'"### \`${name}\` (${conclusion})"$'\n\n'
+            if [[ -n "${output}" ]]; then
+              details+=$'~~~~text\n'"${output}"$'\n~~~~\n'
+              reported+="${output}"$'\n'
+            else
+              details+=$'Nothing the check reported was found in its log; see the run.\n'
+              unexplained=1
+            fi
+          done <<< "${failed_jobs}"
+          if [[ -z "${jobs_listed}" ]]; then
+            details=$'\nThe run\'s jobs could not be listed; see the run.\n'
+            unexplained=1
+          elif [[ -z "${details}" ]]; then
+            details=$'\nNo failed job was found; see the run.\n'
+            unexplained=1
+          fi
+
+          # Only the fixes for what was reported, by the category check_npm_audit.py
+          # tags each failure with (FAIL [CATEGORY]: ...). Any other line (a
+          # refusal, a failed unit test, a category added since) gets the last.
+          has() { grep -qF -- "FAIL [$1]: " <<< "${reported}"; }
+          fixes=""
+          if has expired; then
+            fixes+=$'- **An allowlist entry has expired:** if its reason still holds, move its `expires` later (at most 367 days out); if not, fix the advisory and remove the entry.\n'
+          fi
+          if has no-longer-reported; then
+            fixes+=$'- **An entry\'s advisory, or a package it names, is no longer reported:** remove the entry, or that package from it.\n'
+          fi
+          if has not-allowlisted; then
+            fixes+=$'- **A new advisory at or above the project\'s level:** update the dependency. Only if no usable fix exists and the advisory does not reach production, add an allowlist entry with a tracking issue instead.\n'
+          fi
+          if has not-dev-only; then
+            fixes+=$'- **A `dev_only` entry\'s advisory now reaches production:** a vulnerable copy is no longer dev-only, so the entry\'s reason no longer holds; update the dependency so no vulnerable copy ships.\n'
+          fi
+          others="$(grep -vE '^FAIL \[(expired|no-longer-reported|not-allowlisted|not-dev-only)\]: ' \
+            <<< "${reported%$'\n'}" || true)"
+          if [[ -n "${others}" || -n "${unexplained}" ]]; then
+            fixes+=$'- **Anything else** (a refusal, a failed unit test, or an npm, registry or runner failure): see the run\'s log, and re-run the workflow if it was transient.\n'
+          fi
+
+          # A failed search opens a new issue: a duplicate beats no report.
+          if ! open_issues="$(gh issue list --state open --limit 1000 --json number,title \
+            --jq ".[] | select(.title | startswith(\"${TITLE_PREFIX}\")) | .number")"; then
+            echo "::warning::Could not search for an open issue to comment on; opening a new one."
+            open_issues=""
+          fi
+          number="$(sort -n <<< "${open_issues}" | sed -n 1p)"
+
+          if [[ -n "${number}" ]]; then
+            cat > comment.md <<EOF
+          The weekly \`npm audit\` run on \`main\` failed again on ${today}: ${run_url}
+          ${details}
+          ## How to fix it
+
+          ${fixes}
+          EOF
+            gh issue comment "${number}" --body-file comment.md
+            exit 0
+          fi
+
+          cat > body.md <<EOF
+          The weekly \`npm audit\` run on \`main\` failed on ${today}: ${run_url}
+          ${details}
+          ## How to fix it
+
+          ${fixes}
+          The exceptions are in [\`scripts/security/npm-audit-exceptions.json\`](${repo_url}/blob/main/scripts/security/npm-audit-exceptions.json), and the [README](${repo_url}/blob/main/README.md#local-development) describes the audit. A manual run of the [workflow](${repo_url}/actions/workflows/security-npm.yaml) is strict, like the weekly one, so once the fix is on \`main\` it confirms it. Close this issue from the PR that fixes it, or by hand.
+
+          While this issue is open, each failed weekly run comments here instead of opening another.
+          EOF
+          url="$(gh issue create --title "${TITLE_PREFIX} (${today})" --body-file body.md \
+            --label "${REPORT_LABEL}" --assignee "${REPORT_ASSIGNEE}")"
+          number="${url##*/}"
+          echo "Opened ${url}"
+
+          # Not settable when opening the issue from the CLI. Worth a warning,
+          # not a failure: the issue is open, and the field can be set by hand.
+          printf '{"issue_field_values": [{"field_id": %s, "value": "%s"}]}' "${PRIORITY_FIELD_ID}" "${PRIORITY}" \
+            | gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${number}/issue-field-values" \
+              -H "X-GitHub-Api-Version: 2026-03-10" --input - > /dev/null \
+            || echo "::warning::Could not set ${url}'s Priority to ${PRIORITY}; set it by hand."

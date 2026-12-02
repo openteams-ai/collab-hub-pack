@@ -20,14 +20,17 @@ report less than the lockfile holds.
 
 Each advisory is checked against the allowlist: the file ``--allowlist`` names (which must exist);
 by default, the shared allowlist npm-audit-exceptions.json next to this script, if there is one;
-otherwise DIRECTORY/audit-allowlist.json (none if it is absent). The check fails (exit 1) on:
+otherwise DIRECTORY/audit-allowlist.json (none if it is absent). The check fails (exit 1) on the
+following, each printed to stderr as ``FAIL [CATEGORY]: why``, where CATEGORY is a stable name that
+whatever reads the output can match on, rather than on the wording of why:
 
-- an advisory no allowlist entry covers, at or above LEVEL (default ``low``), or at or above the
-  production level (``--prod-level``, default LEVEL) where it reaches a copy the lockfile does not
-  mark ``dev``, so it ships;
-- a ``dev_only`` entry whose advisory reaches a copy the lockfile does not mark ``dev``;
-- with ``--strict``, an entry due for review: past its ``expires`` date, or covering an advisory,
-  or a package, that is no longer reported.
+- ``not-allowlisted``: an advisory no allowlist entry covers, at or above LEVEL (default ``low``),
+  or at or above the production level (``--prod-level``, default LEVEL) where it reaches a copy the
+  lockfile does not mark ``dev``, so it ships;
+- ``not-dev-only``: a ``dev_only`` entry whose advisory reaches a copy the lockfile does not mark
+  ``dev``;
+- with ``--strict``, an entry due for review: ``expired``, past its ``expires`` date, or
+  ``no-longer-reported``, covering an advisory, or a package, that is no longer reported.
 
 Without ``--strict``, an entry due for review only warns, and an expired entry still covers its
 advisory. Both follow from the calendar or from a change upstream (a fix, a withdrawn advisory, a
@@ -121,6 +124,12 @@ DUE_SOON_DAYS = 7
 ENTRY_REQUIRED = frozenset({"id", "expires", "reason", "tracking"})
 ENTRY_OPTIONAL = frozenset({"dev_only", "package", "directory"})
 THRESHOLD_KEYS = frozenset({"level", "prod_level"})
+# The category each failure is printed under ("FAIL [expired]: ..."): stable names, for whatever
+# reads the output (CI's issue for a failed weekly run, say) to tell the kinds apart by.
+NOT_ALLOWLISTED = "not-allowlisted"
+NOT_DEV_ONLY = "not-dev-only"
+EXPIRED = "expired"
+NO_LONGER_REPORTED = "no-longer-reported"
 REVIEW_TITLE = "npm audit allowlist entry due for review"
 DUE_SOON_TITLE = "npm audit allowlist entry expiring soon"
 
@@ -491,9 +500,10 @@ def production_copies(nodes: set[str], lock_packages: dict[str, dict]) -> list[s
 @dataclass
 class Result:
     lines: list[str] = field(default_factory=list)
-    failures: list[str] = field(default_factory=list)
-    # Entries due for review, with why: warnings, or failures with --strict.
-    reviews: list[tuple[Entry, str]] = field(default_factory=list)
+    # Each with its category and why.
+    failures: list[tuple[str, str]] = field(default_factory=list)
+    # Entries due for review, with the category and why: warnings, or failures with --strict.
+    reviews: list[tuple[Entry, str, str]] = field(default_factory=list)
     # Entries expiring soon, with why: warnings only, even with --strict.
     notices: list[tuple[Entry, str]] = field(default_factory=list)
 
@@ -536,7 +546,9 @@ def check(
                 only = ""
                 if entry is not None and entry.packages is not None:
                     only = f"; its allowlist entry covers only {', '.join(sorted(entry.packages))}"
-                result.failures.append(f"{advisory.id} ({advisory.severity}, {names}) is not allowlisted{only}")
+                result.failures.append(
+                    (NOT_ALLOWLISTED, f"{advisory.id} ({advisory.severity}, {names}) is not allowlisted{only}")
+                )
             else:
                 result.lines.append(f"         below the failing level in {names}, ignored")
         if entry is None or not covered:
@@ -544,13 +556,23 @@ def check(
         covering.add(entry.id)
         if entry.expires < today:
             result.reviews.append(
-                (entry, f"{entry.id}: allowlist entry expired on {entry.expires}; fix the advisory or review it again")
+                (
+                    entry,
+                    EXPIRED,
+                    f"{entry.id}: allowlist entry expired on {entry.expires}; fix the advisory or review it again",
+                )
             )
         if entry.dev_only:
             shipped = production_copies(set().union(*covered.values()), lock)
             if shipped:
                 result.failures.append(
-                    f"{advisory.id}: allowlisted as dev_only, but not dev-only in the lockfile: {', '.join(shipped)}"
+                    (
+                        NOT_DEV_ONLY,
+                        (
+                            f"{advisory.id}: allowlisted as dev_only, but not dev-only in the lockfile: "
+                            f"{', '.join(shipped)}"
+                        ),
+                    )
                 )
                 continue
         scope = " (dev-only, checked)" if entry.dev_only else ""
@@ -567,7 +589,11 @@ def check(
             target = f"{entry.id} in {', '.join(sorted(entry.packages))}" if entry.packages else entry.id
             expired = f", and the entry expired on {entry.expires}" if entry.expires < today else ""
             result.reviews.append(
-                (entry, f"{target}: allowlisted but no longer reported{expired}; remove its allowlist entry")
+                (
+                    entry,
+                    NO_LONGER_REPORTED,
+                    f"{target}: allowlisted but no longer reported{expired}; remove its allowlist entry",
+                )
             )
             continue
         # Still covering, but a package it names may have gone, which would otherwise hide in the list.
@@ -576,6 +602,7 @@ def check(
             result.reviews.append(
                 (
                     entry,
+                    NO_LONGER_REPORTED,
                     (
                         f"{entry.id}: allowlisted in {', '.join(gone)}, but no longer reported there; "
                         "remove them from its package list"
@@ -700,7 +727,7 @@ def audit(args: argparse.Namespace, today: datetime.date, directory: Path, name:
     for line in result.lines:
         print(line)
     in_github_actions = os.environ.get("GITHUB_ACTIONS") == "true"
-    warnings = [(entry, message, REVIEW_TITLE) for entry, message in result.reviews if not args.strict]
+    warnings = [(entry, message, REVIEW_TITLE) for entry, _, message in result.reviews if not args.strict]
     warnings += [(entry, message, DUE_SOON_TITLE) for entry, message in result.notices]
     for entry, message, title in warnings:
         # GitHub reads workflow commands from stdout only.
@@ -710,13 +737,13 @@ def audit(args: argparse.Namespace, today: datetime.date, directory: Path, name:
             print(f"WARNING: {message}")
     failures = result.failures
     if args.strict:
-        for entry, message in result.reviews:
+        for entry, category, message in result.reviews:
             if in_github_actions:
                 print(annotation(message, allowlist.path, entry.id, entry.ordinal, "error"))
-            failures.append(message)
+            failures.append((category, message))
     sys.stdout.flush()
-    for failure in failures:
-        print(f"FAIL: {failure}", file=sys.stderr)
+    for category, failure in failures:
+        print(f"FAIL [{category}]: {failure}", file=sys.stderr)
     return 1 if failures else 0
 
 

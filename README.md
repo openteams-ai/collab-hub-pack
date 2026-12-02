@@ -148,11 +148,14 @@ new npm project needs an entry there, and a `.node-version` beside its
 lockfile. Every exception expires, at most 367 days out. An entry that expires
 within 7 days warns on every run. One that has expired, or whose advisory (or
 a package it names) is no longer reported, warns on PRs and pushes and fails
-the weekly run (and a manual one), so it is reviewed or removed. GitHub emails a scheduled run's
-failure only to whoever last edited its `cron` line, so
-@CAM-Gerlach watches the
-[workflow's runs](https://github.com/openteams-ai/collab-hub-pack/actions/workflows/security-npm.yaml)
-for the weekly one. The check pins the npm settings that decide what is
+the weekly run (and a manual one), so it is reviewed or removed. A failed
+weekly run opens an issue titled "Weekly npm audit failed", with the date,
+labeled `security` and assigned to the weekly run's owner, @CAM-Gerlach; while
+that issue is open, each later failure comments on it instead. It lists what
+the check reported and how to fix it, and is closed by the PR that fixes it,
+or by hand. A manual run of the
+[workflow](https://github.com/openteams-ai/collab-hub-pack/actions/workflows/security-npm.yaml)
+confirms the fix. The check pins the npm settings that decide what is
 audited, so neither an `.npmrc` nor the environment (`NODE_ENV=production`,
 offline mode) can narrow it, and it refuses an audit report that isn't
 internally consistent, an allowlist that repeats a key, and an `--allowlist`

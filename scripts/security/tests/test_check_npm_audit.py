@@ -222,7 +222,7 @@ class AdvisoryTests(CheckTestCase):
         report = self.write("report.json", REPORT)
         code, stderr = self.call(str(self.tmp), "--report", str(report), "--today", TODAY)
         self.assertEqual(code, 1)
-        self.assertIn(f"{ALLOWED} (high, picomatch) is not allowlisted", stderr)
+        self.assertIn(f"FAIL [not-allowlisted]: {ALLOWED} (high, picomatch) is not allowlisted", stderr)
 
     def test_missing_explicit_allowlist_is_refused(self) -> None:
         # A mistyped path would otherwise mean no exceptions and the default level, silently.
@@ -437,7 +437,7 @@ class AllowlistTests(CheckTestCase):
         self.allowlist = {"allowlist": [entry(expires="2026-11-16")]}
         code, stderr = self.run_main("--strict")
         self.assertEqual(code, 1)
-        self.assertIn(f"FAIL: {ALLOWED}: allowlist entry expired on 2026-11-16", stderr)
+        self.assertIn(f"FAIL [expired]: {ALLOWED}: allowlist entry expired on 2026-11-16", stderr)
         self.assertNotIn("WARNING", self.stdout)
 
     def test_expired_entry_below_the_level_still_fails_when_strict(self) -> None:
@@ -502,7 +502,10 @@ class AllowlistTests(CheckTestCase):
         self.report["vulnerabilities"] = {}
         code, stderr = self.run_main("--strict")
         self.assertEqual(code, 1)
-        self.assertIn(f"FAIL: {ALLOWED}: allowlisted but no longer reported; remove its allowlist entry", stderr)
+        self.assertIn(
+            f"FAIL [no-longer-reported]: {ALLOWED}: allowlisted but no longer reported; remove its allowlist entry",
+            stderr,
+        )
         self.assertNotIn("WARNING", self.stdout)
 
     def test_strict_passes_an_entry_still_reported(self) -> None:
@@ -513,7 +516,7 @@ class AllowlistTests(CheckTestCase):
         self.allowlist = {"allowlist": [entry(expires="2026-11-16")]}
         code, stderr = self.run_main("--strict")
         self.assertEqual(code, 1)
-        self.assertIn(f"FAIL: {ALLOWED}: allowlist entry expired on 2026-11-16", stderr)
+        self.assertIn(f"FAIL [expired]: {ALLOWED}: allowlist entry expired on 2026-11-16", stderr)
         self.assertRegex(
             self.stdout,
             r"(?m)^::error file=[^,\n]*allowlist\.json,line=4,title=npm audit allowlist entry due for review::"
@@ -644,7 +647,7 @@ class PackageTests(CheckTestCase):
         self.assertIn(f"WARNING: {message}", self.stdout)
         code, stderr = self.run_main("--strict")
         self.assertEqual(code, 1)
-        self.assertIn(f"FAIL: {message}", stderr)
+        self.assertIn(f"FAIL [no-longer-reported]: {message}", stderr)
 
     def test_package_list_no_longer_reported_anywhere_is_due_for_review(self) -> None:
         self.report["vulnerabilities"] = {}
@@ -755,7 +758,7 @@ class DevOnlyTests(CheckTestCase):
         code, stderr = self.run_main()
         self.assertEqual(code, 1)
         self.assertIn(
-            f"{ALLOWED}: allowlisted as dev_only, but not dev-only in the lockfile: "
+            f"FAIL [not-dev-only]: {ALLOWED}: allowlisted as dev_only, but not dev-only in the lockfile: "
             "node_modules/app-lib/node_modules/picomatch",
             stderr,
         )

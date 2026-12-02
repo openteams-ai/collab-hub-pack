@@ -1,12 +1,14 @@
-name: PR Title
+name: PR Title/Description
 
-# The squash commit that lands on main takes its message from the PR title,
-# and semantic-release derives the version from those messages. This check
-# makes the title machine-parseable before the PR can merge. The format is
-# Conventional Commits 1.0.0:
+# The squash commit that lands on main takes its subject from the PR title and
+# its body from the PR description above the reviewer-context marker
+# (docs/pr-style-guide.md). semantic-release derives the version from those
+# messages, so the title job makes the title machine-parseable before the PR
+# can merge. The format is Conventional Commits 1.0.0:
 # https://www.conventionalcommits.org/en/v1.0.0/
 # No third-party action: the contract is one regex, asserted here.
-# synchronize is kept so the check reports on every head commit; a required
+# The description job keeps the body a short plain-prose summary.
+# synchronize is kept so the checks report on every head commit; a required
 # status check with no result on the current head blocks the merge.
 on:
   pull_request:
@@ -42,7 +44,14 @@ jobs:
           set -euo pipefail
           if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
             # One squash commit per queued PR; its first line is the PR title.
-            mapfile -t titles < <(git log --format=%s "origin/${GROUP_BASE_REF#refs/heads/}..HEAD")
+            # A plain assignment, not a process substitution, so set -e
+            # catches git log failing instead of leaving nothing to check.
+            log=$(git log --format=%s "origin/${GROUP_BASE_REF#refs/heads/}..HEAD")
+            if [ -z "$log" ]; then
+              echo "::error::No commits between origin/${GROUP_BASE_REF#refs/heads/} and the merge group head; no titles to check."
+              exit 1
+            fi
+            mapfile -t titles <<<"$log"
           else
             titles=("$PR_TITLE")
           fi
@@ -64,3 +73,32 @@ jobs:
             echo "Types: feat fix perf refactor docs test build ci chore style revert."
             exit 1
           fi
+
+  # The rules live in scripts/check_pr_body.py, tested by pr-message-tests.yml.
+  description:
+    name: PR description summary
+    # A merge-group event carries no PR body; each body was already checked on
+    # its PR, and edited re-runs this job whenever the body changes. Dependabot
+    # writes its own body, with no marker, which strip_pr_body.py cleans at
+    # merge. The PR author, not github.actor, so a person pushing to a
+    # Dependabot branch does not turn the check on. A skipped job passes a
+    # required check.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          # Resolve the newest 3.14.x instead of whatever the runner image
+          # pre-cached: CPython's eMudhra hardening landed in 3.14.10.
+          python-version: "3.14"
+          check-latest: true
+      - name: Check description
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: printf '%s' "$PR_BODY" | python scripts/check_pr_body.py

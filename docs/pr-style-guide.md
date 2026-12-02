@@ -38,7 +38,20 @@ Place this marker after the summary and any release metadata:
 <!-- reviewer-context -->
 ```
 
-Below it, include only the additional information needed to assess the PR:
+Put the marker on a line of its own; it may be the last line of the
+description. The `PR description summary` check
+([`scripts/check_pr_body.py`](../scripts/check_pr_body.py)) fails a PR unless
+the text above the marker is 50 to 3000 characters with at most 20 line breaks,
+blank lines included, so don't hard-wrap the summary. That text must also have
+no Markdown headings, Markdown tables, HTML comments, HTML tags (including
+`<details>`) or unfilled template placeholders (`SUMMARY_HERE` or a bare
+`Fixes #`), and no lines inside code blocks that start with two or more `#`s
+and a space, which the merge cleanup below would delete. Dependabot PRs are
+exempt. Saving an edited description re-runs the check; re-running the job
+checks the old text.
+
+Below the marker, include only the additional information needed to assess
+the PR:
 
 - Validation performed and results, including meaningful limitations.
 - Screenshots or demos required by the contribution guidelines.
@@ -128,5 +141,4 @@ unmarked legacy description is already a concise commit body; inspect the
 output and edit the PR description first if needed.
 
 These steps do not grant permission to merge or bypass required reviews and
-checks. Marker enforcement in CI is a separate follow-up; this change does not
-require existing open PRs to adopt the marker immediately.
+checks.

@@ -220,34 +220,46 @@ class SharePointClient:
         Graph's explicit sort can omit recently indexed matches. Modified order
         therefore takes one bounded relevance response and sorts it before
         pagination. When Graph reports more matches than that response holds,
-        the page is still the newest of the matches received, flagged
+        those 500 are the most relevant, not the newest, so Graph's own
+        newest-first response is merged in as well (see ``_newest_raw_hits``).
+        The page is then the newest of the matches received from both, flagged
         incomplete: never presented as complete, and never a dead end for a
         broad digest that no narrower window can shrink.
 
         Returns ``(hits, next_page_token, total, incomplete)``.
         """
         modified = sort == "modified"
+        windowed = lower is not None or upper is not None
         # Previous modified tokens indexed a different provider ordering. Bind
-        # the replacement ordering and caller's date zone before accepting one.
-        ordering = f"modified:bounded-v1:{time_zone}" if modified else sort
+        # the replacement ordering before accepting one, and the caller's zone
+        # when it decides which hits fall inside the date window. Without a
+        # window the zone changes neither filtering nor order, so it is not bound.
+        ordering = sort
+        if modified:
+            ordering = f"modified:bounded-v1:{time_zone}" if windowed else "modified:bounded-v1"
         fingerprint = _fingerprint(query, lower, upper, ordering, limit)
         offset = _decode_page_token(page_token, fingerprint)
         zone = _time_zone(time_zone)
+        kql = _kql(query, lower, upper)
         payload = await self._request(
             "POST",
             "/search/query",
             json=_search_body(
-                _kql(query, lower, upper),
+                kql,
                 offset=0 if modified else offset,
                 size=_MAX_MODIFIED_RESULTS if modified else limit,
             ),
             operation="search",
         )
         container = _hits_container(payload)
-        raw_hits = container.get("hits")
-        if not isinstance(raw_hits, list):
-            raw_hits = []
+        raw_hits = _raw_hits(container)
         total = _non_negative_int(container.get("total"))
+        # Only Graph's own flag decides completeness. Its ``total`` is not a
+        # count of distinct matches (it includes repeated rows and has varied
+        # with the requested page size), so it cannot overrule a complete set.
+        incomplete = modified and bool(container.get("moreResultsAvailable"))
+        if incomplete:
+            raw_hits = raw_hits + await self._newest_raw_hits(kql)
         hits: list[SharePointSearchHit] = []
         for raw in raw_hits:
             hit = self._search_hit(raw, lower=lower, upper=upper, zone=zone)
@@ -262,18 +274,15 @@ class SharePointClient:
                 ),
                 reverse=True,
             )
-            # Graph can repeat a driveItem in a larger relevance response.
-            # Keep its newest metadata, while preserving distinct same-name files.
+            # Graph can repeat a driveItem in a larger relevance response, and
+            # the merged newest-first response repeats many of its items. Keep
+            # the newest metadata, while preserving distinct same-name files.
             unique: dict[tuple[str, str], SharePointSearchHit] = {}
             for hit in hits:
                 unique.setdefault((hit.drive_id, hit.id), hit)
             hits = list(unique.values())
             next_offset = offset + limit
             next_token = _encode_page_token(next_offset, fingerprint) if next_offset < len(hits) else ""
-            # Only Graph's own flag decides completeness. Its ``total`` is not a
-            # count of distinct matches (it includes repeated rows and has varied
-            # with the requested page size), so it cannot overrule a complete set.
-            incomplete = bool(container.get("moreResultsAvailable"))
             # A complete set is counted exactly, after filtering and de-duplication.
             # An incomplete one can only be estimated, never below what was counted.
             count = max(total, len(hits)) if incomplete else len(hits)
@@ -282,6 +291,33 @@ class SharePointClient:
         more = bool(container.get("moreResultsAvailable")) and raw_hits and next_offset <= _MAX_SEARCH_OFFSET
         next_token = _encode_page_token(next_offset, fingerprint) if more else ""
         return hits, next_token, total, False
+
+    async def _newest_raw_hits(self, kql: str) -> list:
+        """Graph's own newest-first response, for an incomplete modified-order set.
+
+        A relevance set capped at 500 is not the newest 500, so recently changed
+        files can fall outside it. Graph's explicit sort returns mostly the
+        newest files but can omit recently indexed ones, which is why it is
+        never used alone. Merging both is never worse than either source. This
+        call only adds to a result already flagged incomplete, so a failure
+        falls back to the relevance set rather than failing a search that
+        would otherwise succeed.
+        """
+        try:
+            payload = await self._request(
+                "POST",
+                "/search/query",
+                json=_search_body(kql, offset=0, size=_MAX_MODIFIED_RESULTS, newest_first=True),
+                operation="newest-first search",
+            )
+        except SharePointUpstreamError as exc:
+            logger.warning(
+                "sharepoint_newest_first_search_skipped status=%s error_type=%s",
+                exc.status_code,
+                exc.error_type or "-",
+            )
+            return []
+        return _raw_hits(_hits_container(payload))
 
     async def read_item(self, *, drive_id: str, item_id: str, max_chars: int) -> SharePointReadResponse:
         resource = await self._request(
@@ -527,13 +563,15 @@ def sharepoint_time_bounds(
     return lower, until_date
 
 
-def _search_body(query_string: str, *, offset: int, size: int) -> dict:
+def _search_body(query_string: str, *, offset: int, size: int, newest_first: bool = False) -> dict:
     request: dict = {
         "entityTypes": ["driveItem"],
         "query": {"queryString": query_string},
         "from": offset,
         "size": size,
     }
+    if newest_first:
+        request["sortProperties"] = [{"name": "lastModifiedDateTime", "isDescending": True}]
     return {"requests": [request]}
 
 
@@ -588,7 +626,7 @@ def _decode_page_token(token: str, fingerprint: str) -> int:
         raise SharePointSearchError("page_token is not a SharePoint continuation token")
     if payload.get("fp") != fingerprint:
         raise SharePointSearchError(
-            "page_token belongs to a different search; repeat the original query, dates, sort and limit, "
+            "page_token belongs to a different search; repeat the original query, dates, time zone, sort and limit, "
             "or omit page_token to start over"
         )
     return offset
@@ -601,6 +639,11 @@ def _hits_container(payload: dict) -> dict:
         if isinstance(containers, list) and containers and isinstance(containers[0], dict):
             return containers[0]
     return {}
+
+
+def _raw_hits(container: dict) -> list:
+    hits = container.get("hits")
+    return hits if isinstance(hits, list) else []
 
 
 def _item_metadata(resource: dict) -> SharePointItemMetadata:

@@ -722,13 +722,144 @@ async def test_sharepoint_modified_sort_flags_incomplete_result_set_instead_of_r
     assert second.json()["next_page_token"] == ""
 
 
+async def test_sharepoint_modified_sort_incomplete_set_merges_graph_newest_first_response(tmp_path, monkeypatch):
+    # Past 500 matches, the relevance set is the most relevant 500, not the
+    # newest: a file changed an hour ago can sit outside it. Graph's own sorted
+    # response supplies it, while the relevance set still supplies the recently
+    # indexed file the sorted path omits.
+    requests: list[dict] = []
+    relevance = [
+        _hit(_resource("01OLD", "Old.txt", modified="2026-11-13T09:00:00Z")),
+        _hit(_resource("02INDEXED", "Indexed.txt", modified="2026-11-13T15:00:00Z")),
+        _hit(_resource("03SHARED", "Shared.txt", modified="2026-11-13T10:00:00Z")),
+    ]
+    newest_first = [
+        _hit(_resource("04RECENT", "Recent.txt", modified="2026-11-13T16:00:00Z")),
+        # The same driveItem with newer metadata than the relevance copy.
+        _hit(_resource("03SHARED", "Shared.txt", modified="2026-11-13T14:00:00Z")),
+        _hit(_resource("01OLD", "Old.txt", modified="2026-11-13T09:00:00Z")),
+    ]
+
+    def handler(request: httpx.Request) -> Response:
+        if request.url.path.endswith("/search/query"):
+            sent = json.loads(request.content)["requests"][0]
+            requests.append(sent)
+            hits = newest_first if "sortProperties" in sent else relevance
+            return Response(200, json=_search_response(hits, total=2345, more=True))
+        return _ok_handler(request)
+
+    _install_mock_client(monkeypatch, handler)
+    app = make_app(_config(tmp_path))
+    body = {"since_date": "2026-11-13", "until_date": "2026-11-13", "sort": "modified", "limit": 2}
+    async with _client(app) as client:
+        first = await client.post("/v1/connectors/sharepoint/search", headers=_auth_header(), json=body)
+        assert first.status_code == 200
+        assert [hit["id"] for hit in first.json()["hits"]] == ["04RECENT", "02INDEXED"]
+        assert first.json()["incomplete_results"] is True
+        assert first.json()["total"] == 2345
+        second = await client.post(
+            "/v1/connectors/sharepoint/search",
+            headers=_auth_header(),
+            json={**body, "page_token": first.json()["next_page_token"]},
+        )
+    assert second.status_code == 200
+    # Repeated items appear once, ordered by their newest metadata.
+    assert [hit["id"] for hit in second.json()["hits"]] == ["03SHARED", "01OLD"]
+    assert second.json()["hits"][0]["last_modified"].startswith("2026-11-13T14:00:00")
+    assert second.json()["next_page_token"] == ""
+    # Each page: one relevance search, then one newest-first search, same KQL.
+    assert ["sortProperties" in request for request in requests] == [False, True, False, True]
+    for request in requests:
+        assert request["query"]["queryString"] == "LastModifiedTime>=2026-11-13 AND LastModifiedTime<=2026-11-13"
+        assert request["from"] == 0
+        assert request["size"] == 500
+    assert requests[1]["sortProperties"] == [{"name": "lastModifiedDateTime", "isDescending": True}]
+
+
+@pytest.mark.parametrize("failure", ["throttled", "server_error", "transport"])
+async def test_sharepoint_modified_sort_falls_back_when_newest_first_search_fails(
+    tmp_path, monkeypatch, caplog, failure
+):
+    # The newest-first search only improves a result already flagged incomplete,
+    # so its failure must not fail a broad digest that the relevance set answers.
+    relevance = [
+        _hit(_resource("01OLDER", "Older.txt", modified="2026-11-13T09:00:00Z")),
+        _hit(_resource("02NEWER", "Newer.txt", modified="2026-11-13T15:00:00Z")),
+    ]
+
+    def handler(request: httpx.Request) -> Response:
+        if request.url.path.endswith("/search/query"):
+            if "sortProperties" in json.loads(request.content)["requests"][0]:
+                if failure == "throttled":
+                    return Response(429, json={"error": {"message": "Too many requests"}}, headers={"Retry-After": "7"})
+                if failure == "server_error":
+                    return _graph_error(503, "Service unavailable")
+                raise httpx.ReadTimeout("timed out", request=request)
+            return Response(200, json=_search_response(relevance, total=2345, more=True))
+        return _ok_handler(request)
+
+    caplog.set_level("INFO", logger="frames_server.connectors")
+    _install_mock_client(monkeypatch, handler)
+    app = make_app(_config(tmp_path))
+    async with _client(app) as client:
+        response = await client.post(
+            "/v1/connectors/sharepoint/search",
+            headers=_auth_header(),
+            json={"query": "plan", "sort": "modified", "limit": 5},
+        )
+    assert response.status_code == 200
+    assert [hit["id"] for hit in response.json()["hits"]] == ["02NEWER", "01OLDER"]
+    assert response.json()["incomplete_results"] is True
+    assert response.json()["total"] == 2345
+    assert "sharepoint_newest_first_search_skipped" in _connector_log_events(caplog)
+
+
+async def test_sharepoint_modified_sort_binds_time_zone_only_with_a_date_window(tmp_path, monkeypatch):
+    # Early UTC hours, so all three fall on Nov 13 in both UTC and Auckland.
+    hits = [_hit(_resource(f"{i:02}F", f"F{i}.txt", modified=f"2026-11-13T0{1 + i}:00:00Z")) for i in range(3)]
+
+    def handler(request: httpx.Request) -> Response:
+        if request.url.path.endswith("/search/query"):
+            return Response(200, json=_search_response(hits))
+        return _ok_handler(request)
+
+    _install_mock_client(monkeypatch, handler)
+    app = make_app(_config(tmp_path))
+    windowless = {"query": "plan", "sort": "modified", "limit": 2, "time_zone": "Pacific/Auckland"}
+    windowed = {**windowless, "since_date": "2026-11-13", "until_date": "2026-11-13"}
+    async with _client(app) as client:
+        # Without a window the zone changes neither filtering nor order, so a
+        # continuation under another zone (Desktop's local default) is accepted.
+        first = await client.post("/v1/connectors/sharepoint/search", headers=_auth_header(), json=windowless)
+        second = await client.post(
+            "/v1/connectors/sharepoint/search",
+            headers=_auth_header(),
+            json={**windowless, "time_zone": "UTC", "page_token": first.json()["next_page_token"]},
+        )
+        assert second.status_code == 200
+        assert [hit["id"] for hit in second.json()["hits"]] == ["00F"]
+        # With a window the zone decides which files are inside it, so it is bound,
+        # and the refusal names it among the fields to repeat.
+        first = await client.post("/v1/connectors/sharepoint/search", headers=_auth_header(), json=windowed)
+        assert first.json()["next_page_token"]
+        changed_zone = await client.post(
+            "/v1/connectors/sharepoint/search",
+            headers=_auth_header(),
+            json={**windowed, "time_zone": "UTC", "page_token": first.json()["next_page_token"]},
+        )
+    assert changed_zone.status_code == 422
+    assert "time zone" in changed_zone.json()["detail"]
+
+
 async def test_sharepoint_modified_sort_complete_set_is_not_refused_over_graph_total(tmp_path, monkeypatch):
     # Graph's ``total`` is no count of distinct matches. A response without
     # ``moreResultsAvailable`` is complete even when it reports a larger total.
     hits = [_hit(_resource(f"{i:02}F", f"F{i}.txt", modified=f"2026-11-13T{10 + i}:00:00Z")) for i in range(11)]
+    graph_searches: list[dict] = []
 
     def handler(request: httpx.Request) -> Response:
         if request.url.path.endswith("/search/query"):
+            graph_searches.append(json.loads(request.content)["requests"][0])
             return Response(200, json=_search_response(hits, total=14, more=False))
         return _ok_handler(request)
 
@@ -745,6 +876,9 @@ async def test_sharepoint_modified_sort_complete_set_is_not_refused_over_graph_t
     assert response.json()["total"] == 11
     assert [hit["id"] for hit in response.json()["hits"]] == [f"{i:02}F" for i in reversed(range(11))]
     assert response.json()["next_page_token"] == ""
+    # A complete set needs no newest-first search: one Graph call, unsorted.
+    assert len(graph_searches) == 1
+    assert "sortProperties" not in graph_searches[0]
 
 
 async def test_sharepoint_modified_sort_rejects_page_token_from_before_the_upgrade(tmp_path, monkeypatch):

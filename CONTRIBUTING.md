@@ -95,11 +95,9 @@ every route answers 401, which is why `make api` is the easier path.
 The API is linted and formatted with Ruff, which
 [`.pre-commit-config.yaml`](.pre-commit-config.yaml) runs as Git hooks on the
 files you commit, fixing what it can. The `prek` CI check runs the same hooks
-on every file they cover. The hook pins the same Ruff version as `uv.lock`.
-Dependabot normally bumps both in the same monthly run, in separate PRs that
-should be merged together, as nothing checks that the two match; if you bump
-Ruff by hand, update the hook's `rev` and its `# frozen:` comment to match.
-Install
+on every file they cover. The hook's `rev` is the only place the Ruff version
+is pinned, and Dependabot bumps it; if you bump it by hand, update its
+`# frozen:` comment to match. Install
 [prek](https://prek.j178.dev/) (or pre-commit) and the hooks once in your
 clone:
 
@@ -115,14 +113,7 @@ stage them and commit again. To run the hooks yourself:
 prek run                    # on staged files
 prek run --all-files        # on every file the hooks cover, as CI does
 prek run ruff-format --all-files    # one hook only
-```
-
-To run Ruff directly instead, with the version `uv.lock` pins:
-
-```sh
-cd api
-uv run --only-group lint ruff check src tests
-uv run --only-group lint ruff format src tests
+prek run --files api/src/collab_hub_api/core.py   # given files only
 ```
 
 Bulk reformatting commits like the one that introduced `ruff format` are listed

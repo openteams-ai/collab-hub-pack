@@ -563,17 +563,64 @@ async def test_callback_without_a_started_flow_is_refused(tmp_path, idp):
         assert idp.token_requests == []
 
 
-async def test_callback_cannot_be_replayed(tmp_path, idp):
-    # The transient cookie is cleared by the first attempt, so a replayed
-    # callback URL (history, logs) finds no flow to finish.
+async def test_revisiting_a_completed_callback_returns_to_home_without_replaying_sign_in(tmp_path, idp):
+    app = make_web_app(tmp_path, idp)
+    async with web_client(app) as client:
+        params = await start_signin(client, idp, next_path="/web/home")
+        callback_params = {"code": "stub-code", "state": params["state"]}
+        first = await client.get("/web/oidc/callback", params=callback_params)
+        assert first.status_code == 303
+        assert first.headers["location"] == "/web/home"
+        assert TRANSIENT_COOKIE not in dict(client.cookies)
+        session = client.cookies[SESSION_COOKIE]
+
+        # Home and its refresh both work. Chrome Back then revisits the
+        # completed callback in the same signed-in browser.
+        assert "Alice Example" in (await client.get("/web/home")).text
+        assert "Alice Example" in (await client.get("/web/home")).text
+        replay = await client.get("/web/oidc/callback", params=callback_params)
+        assert replay.status_code == 303
+        assert replay.headers["location"] == "/web/home"
+        assert "set-cookie" not in replay.headers
+        assert client.cookies[SESSION_COOKIE] == session
+        assert "Alice Example" in (await client.get(replay.headers["location"])).text
+    assert len(idp.token_requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("params", "transient_cookie"),
+    [
+        pytest.param({"state": "old-state"}, None, id="missing-code"),
+        pytest.param({"code": "stub-code"}, None, id="missing-state"),
+        pytest.param({"code": "stub-code", "state": "old-state", "error": "access_denied"}, None, id="idp-error"),
+        pytest.param({"code": "stub-code", "state": "old-state"}, "invalid", id="invalid-transient-cookie"),
+    ],
+)
+async def test_signed_in_callback_still_reports_malformed_flows(tmp_path, idp, params, transient_cookie):
+    app = make_web_app(tmp_path, idp)
+    async with web_client(app) as client:
+        assert (await sign_in(client, idp)).status_code == 303
+        session = client.cookies[SESSION_COOKIE]
+        if transient_cookie is not None:
+            client.cookies.set(TRANSIENT_COOKIE, transient_cookie, domain="web.test", path="/")
+        response = await client.get("/web/oidc/callback", params=params)
+        assert response.status_code == 400
+        assert client.cookies[SESSION_COOKIE] == session
+    assert len(idp.token_requests) == 1
+
+
+async def test_revisiting_a_completed_callback_cannot_restore_an_ended_session(tmp_path, idp):
     app = make_web_app(tmp_path, idp)
     async with web_client(app) as client:
         params = await start_signin(client, idp)
-        first = await client.get("/web/oidc/callback", params={"code": "stub-code", "state": params["state"]})
-        assert first.status_code == 303
-        replay = await client.get("/web/oidc/callback", params={"code": "stub-code", "state": params["state"]})
-        assert replay.status_code == 400
-        assert len(idp.token_requests) == 1
+        callback_params = {"code": "stub-code", "state": params["state"]}
+        assert (await client.get("/web/oidc/callback", params=callback_params)).status_code == 303
+        app.state.web_surface.ended_sessions.end(idp.sid)
+
+        response = await client.get("/web/oidc/callback", params=callback_params)
+        assert response.status_code == 400
+        assert (await client.get("/web")).status_code == 303
+    assert len(idp.token_requests) == 1
 
 
 async def test_idp_error_response_fails_without_touching_the_token_endpoint(tmp_path, idp):

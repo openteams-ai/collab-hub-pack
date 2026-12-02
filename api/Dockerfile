@@ -1,7 +1,7 @@
 # At least 3.14.10: the first 3.14 whose ssl module refuses the compromised eMudhra intermediates
 # whatever trust store it is handed (#285).
 FROM python:3.14.10-slim-trixie AS python
-FROM ghcr.io/astral-sh/uv:0.13.11 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.12 AS uv
 FROM node:26.13.1-bookworm-slim AS node
 # At least 0.82.1: the first pixi whose bundled roots exclude the compromised eMudhra chain, which
 # cogs/hermes/pixi.toml requires (requires-pixi).

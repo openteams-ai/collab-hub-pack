@@ -21,7 +21,8 @@ name: npm Dependency Audit
 # or a package no longer reported) only warns on PRs and pushes, as it follows
 # from the calendar or a change upstream, not from the PR; the weekly run fails
 # on it (--strict), so it is reviewed or removed rather than left to cover the
-# advisory if it ever returns. An entry expiring within 7 days warns on every
+# advisory if it ever returns. A manual run is strict too, so the weekly
+# check can be re-run by hand after fixing an entry. An entry expiring within 7 days warns on every
 # run, so the review is seen coming.
 #
 # GitHub emails a scheduled run's failure only to whoever last edited the cron
@@ -44,9 +45,12 @@ on:
 permissions:
   contents: read
 
+# Each event gets its own group, so a push to main never cancels the weekly
+# --strict run, nor it a push's. Only a PR's newer push cancels a running run;
+# within any group, GitHub still replaces a waiting run with a newer one.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   ALLOWLIST: scripts/security/npm-audit-exceptions.json
@@ -104,12 +108,12 @@ jobs:
       # npm cannot ignore an advisory, and one with no patched release would
       # otherwise block CI until upstream ships one; hence the allowlist. An
       # entry due for review gets a warning annotation on its line, except on
-      # the weekly run, which fails on it (--strict): no PR depends on that
-      # run, and a warning on a green run goes unseen.
+      # the weekly and manual runs, which fail on it (--strict): no PR depends
+      # on those runs, and a warning on a green run goes unseen.
       - name: Audit
         env:
           DIRECTORY: ${{ matrix.directory }}
-          STRICT: ${{ github.event_name == 'schedule' && '--strict' || '' }}
+          STRICT: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '--strict' || '' }}
         run: python3 scripts/security/check_npm_audit.py "$DIRECTORY" --allowlist "$ALLOWLIST" $STRICT
 
   # The one check to require. The audits' check names come from the projects

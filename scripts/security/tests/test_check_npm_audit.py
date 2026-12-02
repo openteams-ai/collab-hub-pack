@@ -903,7 +903,7 @@ class ReportTests(CheckTestCase):
                 self.assertIn(message, stderr)
 
     def test_reports_that_once_passed_are_refused(self) -> None:
-        # Each passed with exit 0 before the consistency checks (handoff from apollo-desktop#1193).
+        # Each of these reports exited 0 before the consistency checks existed.
         self.summarize = False
         self.allowlist = {"allowlist": []}
         three_critical = {"info": 0, "low": 0, "moderate": 0, "high": 0, "critical": 3, "total": 3}

@@ -148,7 +148,7 @@ new npm project needs an entry there, and a `.node-version` beside its
 lockfile. Every exception expires, at most 367 days out. An entry that expires
 within 7 days warns on every run. One that has expired, or whose advisory (or
 a package it names) is no longer reported, warns on PRs and pushes and fails
-the weekly run, so it is reviewed or removed. GitHub emails a scheduled run's
+the weekly run (and a manual one), so it is reviewed or removed. GitHub emails a scheduled run's
 failure only to whoever last edited its `cron` line, so
 @CAM-Gerlach watches the
 [workflow's runs](https://github.com/openteams-ai/collab-hub-pack/actions/workflows/security-npm.yaml)

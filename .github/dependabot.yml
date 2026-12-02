@@ -63,6 +63,14 @@ updates:
       docker-compose-minor-and-patch:
         applies-to: version-updates
         update-types: ["minor", "patch"]
+    # A Postgres major bump is a migration, not a version bump: from 18 on, the
+    # image moves PGDATA and its VOLUME, so the container refuses the existing
+    # postgres-data mount, and an existing volume's cluster will not open under a
+    # new major anyway. It moves together with CI's Postgres and a dev-volume
+    # migration path, by hand (#300).
+    ignore:
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

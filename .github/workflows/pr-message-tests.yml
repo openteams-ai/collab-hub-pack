@@ -1,5 +1,8 @@
 name: PR message helper tests
 
+# The canonical copy lives in openteams-ai/collab-hub-pack; other repositories
+# vendor it unchanged, so change it there first.
+
 on:
   pull_request:
     paths:

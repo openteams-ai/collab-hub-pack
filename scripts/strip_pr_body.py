@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Read a PR body from stdin and write its squash commit body to stdout."""
+"""Read a PR body from stdin and write its squash commit body to stdout.
+
+The canonical copy lives in openteams-ai/collab-hub-pack; other repositories
+vendor it unchanged, so change it there first.
+"""
 
 import re
 import sys

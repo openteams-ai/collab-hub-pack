@@ -1,4 +1,8 @@
-"""Regression coverage for squash message cleanup (standard library only)."""
+"""Regression coverage for squash message cleanup (standard library only).
+
+The canonical copy lives in openteams-ai/collab-hub-pack; other repositories
+vendor it unchanged, so change it there first.
+"""
 
 import subprocess
 import sys

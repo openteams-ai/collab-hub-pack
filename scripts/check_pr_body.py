@@ -7,6 +7,9 @@ MAX_LINE_BREAKS line breaks: no Markdown headings, Markdown tables, HTML comment
 tags or unedited PR template placeholders, and nothing strip_pr_body.py would delete
 from it at merge. Prints one message per broken rule and exits 1 if any rule fails.
 See docs/pr-style-guide.md.
+
+The canonical copy lives in openteams-ai/collab-hub-pack; other repositories
+vendor it unchanged, so change it there first.
 """
 
 import os

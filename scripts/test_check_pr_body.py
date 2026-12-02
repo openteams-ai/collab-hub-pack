@@ -1,4 +1,8 @@
-"""Regression coverage for the PR description check (standard library only)."""
+"""Regression coverage for the PR description check (standard library only).
+
+The canonical copy lives in openteams-ai/collab-hub-pack; other repositories
+vendor it unchanged, so change it there first.
+"""
 
 import os
 import subprocess

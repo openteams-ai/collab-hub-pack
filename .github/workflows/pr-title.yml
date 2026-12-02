@@ -1,5 +1,8 @@
 name: PR Title/Description
 
+# The canonical copy lives in openteams-ai/collab-hub-pack; other repositories
+# vendor it unchanged, so change it there first.
+
 # The squash commit that lands on main takes its subject from the PR title and
 # its body from the PR description above the reviewer-context marker
 # (docs/pr-style-guide.md). semantic-release derives the version from those

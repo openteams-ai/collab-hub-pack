@@ -76,39 +76,45 @@ The script reads UTF-8 PR text from stdin and writes the cleaned body to stdout:
 
 1. Normalize `\r\n` line endings to `\n`.
 2. Remove the first `<!-- reviewer-context -->` marker and everything after it.
-3. Remove HTML comments and `##`-or-deeper Markdown heading lines, so older PRs
-   that predate the template need no manual cleanup.
+3. Remove HTML comments and `##`-or-deeper Markdown heading lines. This
+   reduces the cleanup that PRs written before the template need, but does not
+   eliminate it; inspect their output.
 4. Remove everything from the first opening `<details>` tag through the last
    closing `</details>` tag, including the tags. Only tags at the start of a
-   line count, so a literal `<details>` mentioned in prose survives. If the
-   last opening tag is never closed (GitHub truncates large grouped Dependabot
-   descriptions), removal runs to the end of the description.
+   line count, so a literal `<details>` mentioned in prose survives. If an
+   opening tag is never closed and the description ends with Dependabot's
+   `_Description has been truncated_` line, removal runs to the end of the
+   description.
 5. Trim surrounding whitespace while preserving the remaining text, including
    issue references, release footers, and any trailing Dependabot metadata.
 
 Keep essential summary and release metadata outside `<details>` blocks and above
 the marker. Text between separate details blocks is removed too. The script
-fails with no output on a closing `</details>` tag that has no opening tag, or
-on an unedited template (`SUMMARY_HERE` or a bare `Fixes #`); fix the PR
-description rather than merging with a wrong or empty body.
+fails with no output on a closing `</details>` tag that has no opening tag, on
+an opening tag that is never closed in an untruncated description (text after
+it, such as a `BREAKING CHANGE:` footer, would otherwise be lost), or on an
+unedited template (`SUMMARY_HERE` or a bare `Fixes #`); fix the PR description
+rather than merging with a wrong or empty body.
 
 From the repository root, prepare the message (replace `123` with the PR number).
-Run each command only if the preceding command succeeded:
+The body file is created only when the helper succeeds, so a failed run leaves
+no file behind to merge with by mistake:
 
 ```sh
 pr=123
-body_file=$(mktemp)
-gh pr view "$pr" --json body --jq .body > "$body_file.source"
-python3 scripts/strip_pr_body.py < "$body_file.source" > "$body_file"
-cat "$body_file"
+body_file=
+raw=$(gh pr view "$pr" --json body --jq .body) &&
+  body=$(printf '%s\n' "$raw" | python3 scripts/strip_pr_body.py) &&
+  body_file=$(mktemp) &&
+  printf '%s\n' "$body" > "$body_file" &&
+  cat "$body_file"
 ```
 
 Inspect the cleaned file and PR title before merging. If correct and the PR is
 approved and ready to merge, use that exact file:
 
 ```sh
-gh pr merge "$pr" --squash --body-file "$body_file"
-rm "$body_file" "$body_file.source"
+gh pr merge "$pr" --squash --body-file "$body_file" && rm "$body_file"
 ```
 
 If using the GitHub UI, keep the PR title as the subject and delete

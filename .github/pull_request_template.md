@@ -4,13 +4,13 @@ SUMMARY_HERE
 
 <!-- reviewer-context -->
 
-<!-- Everything above the review-context marker becomes the squash commit body.
+<!-- Everything above the reviewer-context marker becomes the squash commit body.
 Add the issue number this fixes after 'Fixes #' (e.g. Fixes #123).
 Replace SUMMARY_HERE with a one to three short paragraph summary of
 the problem and resulting behavior, lasting compat or migration implications,
 and any release metadata (docs/pr-style-guide.md). -->
 
-<!-- Everything at and below the review-context marker is for reviewers
+<!-- Everything at and below the reviewer-context marker is for reviewers
 and must be dropped by the merger (manually if merging from the web UI,
 or via running scripts/strip_pr_body.py if merging from the command line). -->
 

@@ -11,6 +11,8 @@ HEADING = re.compile(r"^##+ .*(?:\n|$)", re.MULTILINE)
 OPEN_DETAILS = re.compile(r"^[ \t]*<details\b[^>]*>", re.IGNORECASE | re.MULTILINE)
 CLOSE_DETAILS = re.compile(r"^[ \t]*</details\s*>", re.IGNORECASE | re.MULTILINE)
 UNEDITED = re.compile(r"SUMMARY_HERE|Fixes #(?!\d)")
+# Dependabot ends a body it had to cut short with this line.
+TRUNCATED = "_Description has been truncated_"
 
 
 def strip_pr_body(body: str) -> str:
@@ -27,7 +29,10 @@ def strip_pr_body(body: str) -> str:
             depth += delta
             if depth < 0:
                 raise ValueError("unmatched </details> tag; inspect the PR body manually")
-        # GitHub truncates long Dependabot bodies, leaving details unclosed.
+        if depth and not summary.rstrip().endswith(TRUNCATED):
+            # Text after an unclosed tag may be a release footer; never drop it silently.
+            raise ValueError("unclosed <details> tag; inspect the PR body manually")
+        # A truncated Dependabot body leaves details unclosed; drop through the end.
         end = len(summary) if depth else closings[-1].end()
         summary = summary[: opening.start()] + summary[end:]
     if UNEDITED.search(summary):

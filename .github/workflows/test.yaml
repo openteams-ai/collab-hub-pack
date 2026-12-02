@@ -38,7 +38,7 @@ jobs:
     # reachable only from the runner; there is no password to hard-code.
     services:
       postgres:
-        image: postgres:16.15@sha256:a3b7f434b2dc57ce85a67e171163eb8ab1a1ebcb39d27484661f26b1dfbe30d6
+        image: postgres:16.16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_DB: collab_test

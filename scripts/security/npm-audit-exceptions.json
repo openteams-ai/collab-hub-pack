@@ -10,7 +10,15 @@
       "package": "glob",
       "id": "GHSA-3g3m-2fjr-6pw4",
       "expires": "2027-02-24",
-      "reason": "glob is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed glob (>= 14.0.2).",
+      "reason": "glob is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed glob (>= 13.0.7).",
+      "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
+    },
+    {
+      "directory": "scripts/release/semantic-release",
+      "package": "glob",
+      "id": "GHSA-qxr8-q827-836c",
+      "expires": "2027-02-24",
+      "reason": "glob is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed glob (>= 14.0.6).",
       "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
     },
     {
@@ -19,6 +27,158 @@
       "id": "GHSA-g3hv-75wg-m249",
       "expires": "2027-02-24",
       "reason": "minimatch is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed minimatch (>= 11.0.1).",
+      "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
+    },
+    {
+      "directory": "scripts/release/semantic-release",
+      "package": "minimatch",
+      "id": "GHSA-c859-jr93-m5j4",
+      "expires": "2027-02-24",
+      "reason": "minimatch is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed minimatch (>= 11.0.8).",
+      "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
+    },
+    {
+      "directory": "scripts/release/semantic-release",
+      "package": "tar",
+      "id": "GHSA-25mm-r35j-6hgm",
+      "expires": "2027-02-24",
+      "reason": "tar is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed tar (>= 8.0.0).",
+      "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
+    },
+    {
+      "directory": "scripts/release/semantic-release",
+      "package": "tar",
+      "id": "GHSA-3wwj-8j6r-q339",
+      "expires": "2027-02-24",
+      "reason": "tar is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed tar (>= 8.0.0).",
+      "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
+    },
+    {
+      "directory": "scripts/release/semantic-release",
+      "package": "tar",
+      "id": "GHSA-4pf9-5fpx-xmr6",
+      "expires": "2027-02-24",
+      "reason": "tar is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed tar (>= 8.0.0).",
+      "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
+    },
+    {
+      "directory": "scripts/release/semantic-release",
+      "package": "tar",
+      "id": "GHSA-6wwr-g865-f46r",
+      "expires": "2027-02-24",
+      "reason": "tar is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed tar (>= 8.0.0).",
+      "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
+    },
+    {
+      "directory": "scripts/release/semantic-release",
+      "package": "tar",
+      "id": "GHSA-72fp-85cc-g945",
+      "expires": "2027-02-24",
+      "reason": "tar is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed tar (>= 8.0.0).",
+      "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
+    },
+    {
+      "directory": "scripts/release/semantic-release",
+      "package": "tar",
+      "id": "GHSA-7c32-79xj-j3jp",
+      "expires": "2027-02-24",
+      "reason": "tar is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed tar (>= 8.0.2).",
+      "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
+    },
+    {
+      "directory": "scripts/release/semantic-release",
+      "package": "tar",
+      "id": "GHSA-98v3-7xjr-fg83",
+      "expires": "2027-02-24",
+      "reason": "tar is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed tar (>= 8.0.0).",
+      "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
+    },
+    {
+      "directory": "scripts/release/semantic-release",
+      "package": "tar",
+      "id": "GHSA-ffhw-4r4q-5cwv",
+      "expires": "2027-02-24",
+      "reason": "tar is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed tar (>= 8.0.0).",
+      "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
+    },
+    {
+      "directory": "scripts/release/semantic-release",
+      "package": "tar",
+      "id": "GHSA-gvrf-jx37-rjv5",
+      "expires": "2027-02-24",
+      "reason": "tar is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed tar (>= 8.0.0).",
+      "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
+    },
+    {
+      "directory": "scripts/release/semantic-release",
+      "package": "tar",
+      "id": "GHSA-hqgx-p3r3-2cfg",
+      "expires": "2027-02-24",
+      "reason": "tar is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed tar (>= 8.0.0).",
+      "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
+    },
+    {
+      "directory": "scripts/release/semantic-release",
+      "package": "tar",
+      "id": "GHSA-jmj2-9c5q-vw73",
+      "expires": "2027-02-24",
+      "reason": "tar is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed tar (>= 8.0.0).",
+      "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
+    },
+    {
+      "directory": "scripts/release/semantic-release",
+      "package": "tar",
+      "id": "GHSA-mhqm-9wj8-w7r4",
+      "expires": "2027-02-24",
+      "reason": "tar is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed tar (>= 8.0.0).",
+      "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
+    },
+    {
+      "directory": "scripts/release/semantic-release",
+      "package": "tar",
+      "id": "GHSA-mpg7-vg3p-wc3m",
+      "expires": "2027-02-24",
+      "reason": "tar is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed tar (>= 8.0.0).",
+      "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
+    },
+    {
+      "directory": "scripts/release/semantic-release",
+      "package": "tar",
+      "id": "GHSA-p96f-8xj2-g85p",
+      "expires": "2027-02-24",
+      "reason": "tar is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed tar (>= 8.0.0).",
+      "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
+    },
+    {
+      "directory": "scripts/release/semantic-release",
+      "package": "tar",
+      "id": "GHSA-ph3c-p786-j4rp",
+      "expires": "2027-02-24",
+      "reason": "tar is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed tar (>= 7.5.24).",
+      "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
+    },
+    {
+      "directory": "scripts/release/semantic-release",
+      "package": "tar",
+      "id": "GHSA-qv2w-fc3h-pm27",
+      "expires": "2027-02-24",
+      "reason": "tar is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed tar (>= 8.0.0).",
+      "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
+    },
+    {
+      "directory": "scripts/release/semantic-release",
+      "package": "tar",
+      "id": "GHSA-rgjp-p5j7-w36x",
+      "expires": "2027-02-24",
+      "reason": "tar is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed tar (>= 8.0.0).",
+      "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
+    },
+    {
+      "directory": "scripts/release/semantic-release",
+      "package": "tar",
+      "id": "GHSA-wpwg-r92p-fjjh",
+      "expires": "2027-02-24",
+      "reason": "tar is bundled inside npm, which only @semantic-release/npm pulls in. .releaserc.json does not load that plugin, so the code never runs, and no npm release yet bundles a fixed tar (>= 8.0.0).",
       "tracking": "https://github.com/openteams-ai/collab-hub-pack/issues/324"
     }
   ]

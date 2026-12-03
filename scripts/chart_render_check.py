@@ -38,6 +38,7 @@ WEB_PAGE_VARS = (
     "COLLAB_HUB_API__WEB__HUB_DOMAIN",
     "COLLAB_HUB_API__WEB__DESKTOP_DOWNLOAD_URL",
     "COLLAB_HUB_API__WEB__DOCS_URL",
+    "COLLAB_HUB_API__WEB__WEB_CLIENT",
 )
 
 
@@ -307,12 +308,42 @@ def case_account_link_with_indexer(r: Rendered) -> None:
     assert name not in r.indexer.env, sorted(r.indexer.env)
 
 
+MEMBERSHIP_API_PREFIX = "COLLAB_HUB_API__FRAMES__MEMBERSHIP_API__"
+
+
+def case_membership_api(r: Rendered) -> None:
+    # The membership API for add-on services (issue #270): the client ids as
+    # JSON and the audience reach the API replicas; the indexer serves no
+    # requests and carries neither.
+    settings = {n: r.value(n) for n in r.env if n.startswith(MEMBERSHIP_API_PREFIX)}
+    assert settings == {
+        MEMBERSHIP_API_PREFIX + "CLIENT_IDS": '["usage-control","subscription-manager"]',
+        MEMBERSHIP_API_PREFIX + "AUDIENCE": "collab-hub-membership",
+    }, settings
+    assert r.indexer is not None
+    assert not [n for n in r.indexer.env if n.startswith(MEMBERSHIP_API_PREFIX)], sorted(r.indexer.env)
+
+
+def case_membership_api_off(r: Rendered) -> None:
+    # Off by default: nothing rendered, so an upgrade changes nothing.
+    assert not [n for n in r.env if n.startswith(MEMBERSHIP_API_PREFIX)], sorted(r.env)
+
+
 def case_home_page(r: Rendered) -> None:
     # The home page's links: the domain and the two named links reach the API
     # replicas as the settings the API reads.
     assert r.value("COLLAB_HUB_API__WEB__HUB_DOMAIN") == "example.org"
     assert r.value("COLLAB_HUB_API__WEB__DESKTOP_DOWNLOAD_URL") == "https://downloads.example.com/collab"
     assert r.value("COLLAB_HUB_API__WEB__DOCS_URL") == "https://docs.example.com/collab"
+    # No web client unless a hub says it runs one (issue #332): nothing renders.
+    assert "COLLAB_HUB_API__WEB__WEB_CLIENT" not in r.env, sorted(r.env)
+
+
+def case_web_client(r: Rendered) -> None:
+    # A hub that runs the web client tells the API so, which then links to it.
+    assert r.value("COLLAB_HUB_API__WEB__WEB_CLIENT") == "true"
+    assert r.indexer is not None
+    assert "COLLAB_HUB_API__WEB__WEB_CLIENT" not in r.indexer.env, sorted(r.indexer.env)
 
 
 GATEWAY_REF = {"group": "gateway.networking.k8s.io", "kind": "Gateway"}
@@ -621,7 +652,10 @@ def case_run_controller_remote_existing_namespace(r: Rendered) -> None:
 
 
 CASES = {
+    "membership-api": case_membership_api,
+    "membership-api-off": case_membership_api_off,
     "home-page": case_home_page,
+    "web-client": case_web_client,
     "root-host": case_root_host,
     "root-host-listener": case_root_host_listener,
     "no-root-host": case_no_root_host,

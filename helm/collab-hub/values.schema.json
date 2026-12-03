@@ -796,6 +796,26 @@
             }
           }
         },
+        "membershipApi": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clientIds": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^\\S+$"
+              },
+              "description": "Client ids of the add-on services allowed to read organization membership. Empty mounts nothing."
+            },
+            "audience": {
+              "type": "string",
+              "pattern": "^(\\S(.*\\S)?)?$",
+              "description": "Audience a service token must carry; empty skips the audience check."
+            }
+          }
+        },
         "invitations": {
           "type": "object",
           "additionalProperties": false,
@@ -1174,6 +1194,10 @@
           "type": "string",
           "description": "Domain the home page builds its links from; empty takes the issuer's host without keycloak. A bare host name.",
           "pattern": "^$|^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$"
+        },
+        "webClient": {
+          "type": "boolean",
+          "description": "Whether the hub runs the Collab web client at collab.<hubDomain>; false (default) shows no link into it."
         },
         "desktopDownloadUrl": {
           "type": "string",

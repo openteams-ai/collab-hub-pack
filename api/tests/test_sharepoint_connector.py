@@ -24,7 +24,13 @@ from collab_hub_api.connectors.models import (
     SharePointReadRequest,
     SharePointSearchRequest,
 )
-from collab_hub_api.connectors.sharepoint_client import _kql, _site_from_web_url, _strip_search_markup
+from collab_hub_api.connectors.sharepoint_client import (
+    _encode_page_token,
+    _fingerprint,
+    _kql,
+    _site_from_web_url,
+    _strip_search_markup,
+)
 from collab_hub_api.connectors.sharepoint_text import PdfExtractionError, extract_pdf_text, extract_pdf_text_async
 from collab_hub_api.core import make_app
 from collab_hub_api.frames.observability import JsonFormatter
@@ -155,6 +161,15 @@ def _ok_handler(request: httpx.Request) -> Response:
     if path.endswith("/search/query"):
         return Response(200, json=_search_response([]))
     return _graph_error(404, "Item not found")
+
+
+def _connector_log_events(caplog) -> list[str]:
+    """Event names of the SharePoint lines the connector loggers emitted, in order."""
+    return [
+        record.getMessage().split(" ", 1)[0]
+        for record in caplog.records
+        if record.name == "frames_server.connectors" and record.getMessage().startswith("sharepoint_")
+    ]
 
 
 def _minimal_pdf(text: str) -> bytes:
@@ -398,8 +413,10 @@ async def test_sharepoint_access_transport_diagnostics(
     ],
 )
 async def test_sharepoint_transport_diagnostics_preserve_operation_gateway_error(
-    tmp_path, monkeypatch, endpoint, payload, operation
+    tmp_path, monkeypatch, caplog, endpoint, payload, operation
 ):
+    caplog.set_level("INFO", logger="frames_server.connectors")
+
     def handler(request: httpx.Request) -> Response:
         raise httpx.ConnectError("PRIVATE-TRANSPORT-DETAIL", request=request)
 
@@ -410,6 +427,79 @@ async def test_sharepoint_transport_diagnostics_preserve_operation_gateway_error
     assert response.status_code == 502
     assert response.json()["detail"] == f"SharePoint {operation} failed: transport error (ConnectError)"
     assert "PRIVATE-TRANSPORT-DETAIL" not in response.text
+    # One operator line per failure: the router's upstream line is not repeated.
+    assert _connector_log_events(caplog) == ["sharepoint_graph_transport_error"]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "payload", "event"),
+    [
+        ("/v1/connectors/sharepoint/search", {"query": "project"}, "sharepoint_search_upstream_error"),
+        (
+            f"/v1/connectors/sharepoint/drives/{DRIVE_ID}/items/{ITEM_ID}/read",
+            {},
+            "sharepoint_item_read_upstream_error",
+        ),
+    ],
+)
+async def test_sharepoint_http_error_responses_keep_the_router_upstream_log(
+    tmp_path, monkeypatch, caplog, endpoint, payload, event
+):
+    caplog.set_level("INFO", logger="frames_server.connectors")
+    _install_mock_client(monkeypatch, lambda request: _graph_error(500, "boom"))
+    app = make_app(_config(tmp_path))
+    async with _client(app) as client:
+        response = await client.post(endpoint, headers=_auth_header(), json=payload)
+    assert response.status_code == 502
+    assert _connector_log_events(caplog) == [event]
+
+
+@pytest.mark.parametrize(
+    ("name", "mime", "operation"),
+    [
+        ("readme.txt", "text/plain", "download"),
+        ("report.pdf", "application/pdf", "download"),
+        ("plan.docx", DOCX_MIME, "convert"),
+    ],
+)
+@pytest.mark.parametrize("failed_host", ["graph.test", "contoso.sharepoint.test"])
+@pytest.mark.parametrize("error_type", [httpx.ReadTimeout, httpx.ConnectError, httpx.RemoteProtocolError])
+async def test_sharepoint_download_transport_diagnostics(
+    tmp_path, monkeypatch, caplog, name, mime, operation, failed_host, error_type
+):
+    caplog.set_level("INFO", logger="frames_server.connectors")
+    # The download host is reached through a pre-authenticated URL, so the raw
+    # exception text is the likeliest place for one to leak from.
+    private_url = f"{DOWNLOAD_HOST}/download/raw?tempauth={STATIC_TOKEN}"
+    private_message = f"PRIVATE-TRANSPORT-DETAIL {private_url}"
+    ok_handler, _seen = _read_handler(_resource(ITEM_ID, name, mime=mime))
+
+    def handler(request: httpx.Request) -> Response:
+        is_content = request.url.path.endswith("/content") or request.url.host == "contoso.sharepoint.test"
+        if is_content and request.url.host == failed_host:
+            raise error_type(private_message, request=request)
+        return ok_handler(request)
+
+    _install_mock_client(monkeypatch, handler)
+    app = make_app(_config(tmp_path))
+    async with _client(app) as client:
+        response = await client.post(_read_path(), headers=_auth_header(), json={})
+        # A failed document download must not hold the extraction permit.
+        again = await client.post(_read_path(), headers=_auth_header(), json={})
+    assert response.status_code == again.status_code == 502
+    assert response.json()["detail"] == f"SharePoint {operation} failed: transport error ({error_type.__name__})"
+
+    assert _connector_log_events(caplog) == ["sharepoint_graph_transport_error"] * 2
+    records = [
+        record for record in caplog.records if record.getMessage().startswith("sharepoint_graph_transport_error ")
+    ]
+    # Check the production formatter: extra attributes alone may be dropped.
+    rendered_log = JsonFormatter().format(records[0])
+    assert f"operation={operation} " in rendered_log
+    assert error_type.__name__ in rendered_log
+    for private_value in (private_message, private_url, STATIC_TOKEN, "tempauth"):
+        assert private_value not in response.text
+        assert private_value not in rendered_log
 
 
 async def test_sharepoint_static_token_wins_over_broker(tmp_path, monkeypatch):
@@ -525,10 +615,218 @@ async def test_sharepoint_search_sort_modified_and_date_window(tmp_path, monkeyp
     assert response.status_code == 200
     sent = captured["body"]["requests"][0]
     assert sent["query"]["queryString"] == "LastModifiedTime>=2026-10-01 AND LastModifiedTime<=2026-10-07"
-    assert sent["sortProperties"] == [{"name": "lastModifiedDateTime", "isDescending": True}]
+    assert "sortProperties" not in sent
+    assert sent["from"] == 0
+    assert sent["size"] == 500
     # Hits Graph returned from outside the window (too old, too new) and a hit
     # with no modified time are all dropped Hub-side as well.
     assert [hit["name"] for hit in response.json()["hits"]] == ["Recent.docx"]
+
+
+async def test_sharepoint_modified_sort_keeps_new_matches_and_pages_global_order(tmp_path, monkeypatch):
+    requests: list[dict] = []
+    old = _hit(_resource("01OLD", "Old.txt", modified="2026-11-06T14:00:00Z"))
+    new = _hit(_resource("02NEW", "New.txt", modified="2026-11-13T14:00:00Z"))
+
+    def handler(request: httpx.Request) -> Response:
+        if request.url.path.endswith("/search/query"):
+            sent = json.loads(request.content)["requests"][0]
+            requests.append(sent)
+            # Models the observed Graph failure, which the Hub avoids by never
+            # sending sortProperties (asserted below): the sorted path drops new
+            # matches, in the worst case all of them. Reintroducing the sort would
+            # also make the first page miss 02NEW.
+            if "sortProperties" in sent:
+                hits = [old]
+            else:
+                hits = [old, new]  # relevance order differs from chronology
+            return Response(200, json=_search_response(hits, total=len(hits)))
+        return _ok_handler(request)
+
+    _install_mock_client(monkeypatch, handler)
+    app = make_app(_config(tmp_path))
+    body = {
+        "query": "routing",
+        "since_date": "2026-11-06",
+        "until_date": "2026-11-13",
+        "time_zone": "America/Puerto_Rico",
+        "sort": "modified",
+        "limit": 1,
+    }
+    async with _client(app) as client:
+        first = await client.post("/v1/connectors/sharepoint/search", headers=_auth_header(), json=body)
+        assert first.status_code == 200
+        assert [hit["id"] for hit in first.json()["hits"]] == ["02NEW"]
+        assert first.json()["total"] == 2
+        assert first.json()["incomplete_results"] is False
+        token = first.json()["next_page_token"]
+        assert token
+        second = await client.post(
+            "/v1/connectors/sharepoint/search", headers=_auth_header(), json={**body, "page_token": token}
+        )
+        assert second.status_code == 200
+        assert [hit["id"] for hit in second.json()["hits"]] == ["01OLD"]
+        assert second.json()["total"] == 2
+        assert second.json()["next_page_token"] == ""
+        changed_zone = await client.post(
+            "/v1/connectors/sharepoint/search",
+            headers=_auth_header(),
+            json={**body, "page_token": token, "time_zone": "Pacific/Auckland"},
+        )
+        assert changed_zone.status_code == 422
+    assert len(requests) == 2  # incompatible tokens fail before Graph access
+    for request in requests:
+        assert request["query"]["queryString"] == (
+            "(routing) AND LastModifiedTime>=2026-11-06 AND LastModifiedTime<=2026-11-13"
+        )
+        assert request["from"] == 0
+        assert "sortProperties" not in request
+
+
+@pytest.mark.parametrize("graph_total,expected_total", [(2345, 2345), (0, 3)])
+async def test_sharepoint_modified_sort_flags_incomplete_result_set_instead_of_refusing(
+    tmp_path, monkeypatch, graph_total, expected_total
+):
+    # A broad digest on a busy tenant: more files changed in the narrowest window
+    # than one Graph response holds. A refusal would fail that digest every time,
+    # so the Hub pages the newest of the matches it received and flags the list.
+    hits = [
+        _hit(_resource("01OLDER", "Older.txt", modified="2026-11-13T09:00:00Z")),
+        _hit(_resource("02NEWEST", "Newest.txt", modified="2026-11-13T15:00:00Z")),
+        _hit(_resource("03MIDDLE", "Middle.txt", modified="2026-11-13T12:00:00Z")),
+    ]
+
+    def handler(request: httpx.Request) -> Response:
+        if request.url.path.endswith("/search/query"):
+            return Response(200, json=_search_response(hits, total=graph_total, more=True))
+        return _ok_handler(request)
+
+    _install_mock_client(monkeypatch, handler)
+    app = make_app(_config(tmp_path))
+    body = {"since_date": "2026-11-13", "until_date": "2026-11-13", "sort": "modified", "limit": 2}
+    async with _client(app) as client:
+        first = await client.post("/v1/connectors/sharepoint/search", headers=_auth_header(), json=body)
+        assert first.status_code == 200
+        assert first.json()["incomplete_results"] is True
+        # Graph's estimate, never below the matches the Hub itself counted.
+        assert first.json()["total"] == expected_total
+        assert [hit["id"] for hit in first.json()["hits"]] == ["02NEWEST", "03MIDDLE"]
+        second = await client.post(
+            "/v1/connectors/sharepoint/search",
+            headers=_auth_header(),
+            json={**body, "page_token": first.json()["next_page_token"]},
+        )
+    assert second.status_code == 200
+    assert second.json()["incomplete_results"] is True
+    assert [hit["id"] for hit in second.json()["hits"]] == ["01OLDER"]
+    assert second.json()["next_page_token"] == ""
+
+
+async def test_sharepoint_modified_sort_complete_set_is_not_refused_over_graph_total(tmp_path, monkeypatch):
+    # Graph's ``total`` is no count of distinct matches. A response without
+    # ``moreResultsAvailable`` is complete even when it reports a larger total.
+    hits = [_hit(_resource(f"{i:02}F", f"F{i}.txt", modified=f"2026-11-13T{10 + i}:00:00Z")) for i in range(11)]
+
+    def handler(request: httpx.Request) -> Response:
+        if request.url.path.endswith("/search/query"):
+            return Response(200, json=_search_response(hits, total=14, more=False))
+        return _ok_handler(request)
+
+    _install_mock_client(monkeypatch, handler)
+    app = make_app(_config(tmp_path))
+    async with _client(app) as client:
+        response = await client.post(
+            "/v1/connectors/sharepoint/search",
+            headers=_auth_header(),
+            json={"query": "plan", "sort": "modified", "limit": 25},
+        )
+    assert response.status_code == 200
+    assert response.json()["incomplete_results"] is False
+    assert response.json()["total"] == 11
+    assert [hit["id"] for hit in response.json()["hits"]] == [f"{i:02}F" for i in reversed(range(11))]
+    assert response.json()["next_page_token"] == ""
+
+
+async def test_sharepoint_modified_sort_rejects_page_token_from_before_the_upgrade(tmp_path, monkeypatch):
+    graph_searches: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> Response:
+        if request.url.path.endswith("/search/query"):
+            graph_searches.append(request)
+            return Response(200, json=_search_response([]))
+        return _ok_handler(request)
+
+    _install_mock_client(monkeypatch, handler)
+    app = make_app(_config(tmp_path))
+    # What the previous release issued for this search's second page: Graph's
+    # ``from`` offset under a fingerprint that named plain ``modified`` as the sort.
+    old_token = _encode_page_token(10, _fingerprint("plan", None, None, "modified", 10))
+    async with _client(app) as client:
+        response = await client.post(
+            "/v1/connectors/sharepoint/search",
+            headers=_auth_header(),
+            json={"query": "plan", "sort": "modified", "limit": 10, "page_token": old_token},
+        )
+    assert response.status_code == 422
+    # A well-formed token for a different search, not a malformed one.
+    assert "belongs to a different search" in response.json()["detail"]
+    assert "omit page_token to start over" in response.json()["detail"]
+    assert graph_searches == []  # rejected before any Graph search
+
+
+async def test_sharepoint_modified_sort_ties_and_missing_dates_are_stable_across_pages(tmp_path, monkeypatch):
+    hits = [
+        _hit(_resource("01A", "A.txt", modified="2026-11-13T14:00:00Z")),
+        _hit(_resource("02B", "B.txt", modified="2026-11-13T14:00:00Z")),
+        _hit(_resource("01A", "A.txt", modified="2026-11-13T14:00:00Z")),
+        _hit(_resource("03UNDATED", "Undated.txt", modified="")),
+    ]
+
+    def handler(request: httpx.Request) -> Response:
+        if request.url.path.endswith("/search/query"):
+            hits.reverse()  # Graph's relevance order can change between requests.
+            return Response(200, json=_search_response(hits))
+        return _ok_handler(request)
+
+    _install_mock_client(monkeypatch, handler)
+    app = make_app(_config(tmp_path))
+    body = {"query": "plan", "sort": "modified", "limit": 2}
+    async with _client(app) as client:
+        first = await client.post("/v1/connectors/sharepoint/search", headers=_auth_header(), json=body)
+        assert first.status_code == 200
+        assert first.json()["total"] == 3
+        assert [hit["id"] for hit in first.json()["hits"]] == ["02B", "01A"]
+        second = await client.post(
+            "/v1/connectors/sharepoint/search",
+            headers=_auth_header(),
+            json={**body, "page_token": first.json()["next_page_token"]},
+        )
+    assert second.status_code == 200
+    assert [hit["id"] for hit in second.json()["hits"]] == ["03UNDATED"]
+    assert second.json()["next_page_token"] == ""
+
+
+async def test_sharepoint_modified_sort_accepts_complete_five_hundred_match_boundary(tmp_path, monkeypatch):
+    hits = [_hit(_resource(f"{i:04}", "Plan.txt")) for i in range(500)]
+
+    def handler(request: httpx.Request) -> Response:
+        if request.url.path.endswith("/search/query"):
+            return Response(200, json=_search_response(hits, total=500))
+        return _ok_handler(request)
+
+    _install_mock_client(monkeypatch, handler)
+    app = make_app(_config(tmp_path))
+    async with _client(app) as client:
+        response = await client.post(
+            "/v1/connectors/sharepoint/search",
+            headers=_auth_header(),
+            json={"query": "plan", "sort": "modified", "limit": 2},
+        )
+    assert response.status_code == 200
+    assert response.json()["total"] == 500
+    assert response.json()["incomplete_results"] is False
+    assert [hit["id"] for hit in response.json()["hits"]] == ["0499", "0498"]
+    assert response.json()["next_page_token"]
 
 
 async def test_sharepoint_search_days_back_uses_callers_zone(tmp_path, monkeypatch):

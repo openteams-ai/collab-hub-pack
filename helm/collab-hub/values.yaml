@@ -523,6 +523,20 @@ frames:
       # this mapping is looked up instead, which needs group-read authority.
       # Example: {"/llm": "fcd9e0f8-d05e-4e13-ae25-97846cfade17"}
       groupIds: {}
+  membershipApi:
+    # -- Client ids of the add-on services (for example usage control and a
+    # subscription manager) allowed to read organization membership through
+    # GET /v1/membership/... (docs/membership-api.md). Empty, the default,
+    # mounts nothing. Each add-on signs in with its own client-credentials
+    # client; a token is accepted only when its azp is listed here AND it
+    # carries the same id in Keycloak's client_id claim, so a person signing in
+    # through an add-on's client is refused. Requires frames.auth.orgSource
+    # membership or single, and frames.auth.bearer.jwksUrl.
+    clientIds: []
+    # -- Audience a service token must carry. Empty skips the audience check;
+    # set it (with an audience mapper on each add-on client) so a token minted
+    # for some other resource server is not accepted here.
+    audience: ""
   storage:
     # -- Frame content backend used by the API: local or s3.
     backend: local
@@ -877,6 +891,12 @@ home:
   # issuer's host without its leading "keycloak.", as the desktop does. A bare
   # host name. Becomes COLLAB_HUB_API__WEB__HUB_DOMAIN on the API only.
   hubDomain: ""
+  # -- Whether this hub runs the Collab web client at collab.<hubDomain>.
+  # false (the default) shows no link into it on the home and account pages;
+  # true adds "Collab", "Frames", "Open Collab" and "Manage your Frames". Set
+  # it only where the web client actually runs. Becomes
+  # COLLAB_HUB_API__WEB__WEB_CLIENT on the API only.
+  webClient: false
   # -- Where the home page's desktop download link points: the Collab macOS
   # installer, the same file for every hub. Empty renders no link. Same rules
   # as accountPageUrl.

@@ -210,6 +210,23 @@ def test_a_binding_the_hub_cannot_admit_leaves_the_install_fetched_with_the_reas
     assert done.state == "fetched" and "FAKE_KEY" in done.failure and "not set" in done.failure
 
 
+def test_a_check_refused_for_want_of_a_check_entry_point_names_the_cogs_sdk(registry, tmp_path):
+    # A Cog built on an SDK older than the built-in lifecycle entry points refuses `check` as any unknown one.
+    def old_sdk(entry_point, value, **feedback):
+        if entry_point == "check":
+            return ResultEnvelope.failure("invalid-input", "acme/ctx has no entry point 'check': it has ask")
+        return selecting()(entry_point, value, **feedback)
+
+    reference = published(registry, tmp_path)
+    store = InMemoryInstallStore()
+    asked = store.create(row(reference))
+    store.claim(asked.id, "one")
+    done = installer(store, InMemoryCogExecutor({str(reference): old_sdk}), registry).install(asked.id)
+    assert done.state == "bound" and done.failed_step == "check"
+    assert "serves no check entry point" in done.failure and "collab-hub-cog-worker" in done.failure
+    assert done.failure.endswith("(invalid-input: acme/ctx has no entry point 'check': it has ask)")
+
+
 def test_a_cog_that_requires_nothing_is_bound_to_nothing_and_checked_by_readiness_alone(registry, tmp_path):
     reference = published(registry, tmp_path)
     store, seen = InMemoryInstallStore(), []

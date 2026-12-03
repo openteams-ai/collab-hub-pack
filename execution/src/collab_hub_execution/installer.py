@@ -316,6 +316,10 @@ class Installer:
                 if not isinstance(envelope, ResultEnvelope) or not envelope.ok:
                     error = getattr(envelope, "error", None)
                     reason = f"{error.code}: {error.detail}" if error else "check answered no envelope"
+                    if error and error.code == "invalid-input" and f"no entry point {CHECK!r}" in str(error.detail):
+                        # An SDK (collab-hub-cog-worker) older than the built-in lifecycle entry points.
+                        reason = ("the card lists check under lifecycle but the Cog serves no check entry point; "
+                                  f"rebuild it on a collab-hub-cog-worker that has one ({reason})")
                     _log.warning("check of %s failed: %s", row.reference, reason)
                     return self.store.record(row.id, install.check_failed(step=CHECK, reason=_bound(reason)),
                                              failure=f"check: {_bound(reason)}", failed_step=CHECK,

@@ -12,3 +12,23 @@ serve = "python serve.py"
 [dependencies]
 # 3.12.16 is the first 3.12 whose ssl module refuses the compromised eMudhra intermediates (#285).
 python = ">=3.12.16,<3.13"
+
+# The Cog profile the catalog reads (openteams/cog-manifest 0.1), so a published echo is indexed and installable.
+# It requires nothing, so its install binds nothing, and readiness alone is its check.
+[tool.cog]
+schema = "openteams/cog-manifest [0.1]"
+id = "dev/echo"
+kind = "complete"
+
+[[tool.cog.interfaces]]
+name = "worker"
+kind = "http-json"
+task = "serve"
+audience = "lifecycle"
+default = true
+
+[[tool.cog.interfaces]]
+name = "run"
+kind = "http-json"
+task = "run"
+audience = "usage"

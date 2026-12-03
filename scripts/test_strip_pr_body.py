@@ -1,4 +1,8 @@
-"""Regression coverage for squash message cleanup (standard library only)."""
+"""Regression coverage for squash message cleanup (standard library only).
+
+The canonical copy lives in openteams-ai/collab-hub-pack; other repositories
+vendor it unchanged, so change it there first.
+"""
 
 import subprocess
 import sys
@@ -33,9 +37,15 @@ class StripPrBodyTests(unittest.TestCase):
         self.assertEqual(strip_pr_body(body), body + "\n")
 
     def test_truncated_details_run_to_end(self):
-        # GitHub truncates large grouped Dependabot bodies before the closing tag.
-        body = "Bumps the deps group with 9 updates.\n<details>\n<summary>Release notes</summary>\n<details>\ncut off"
+        # Dependabot truncates large grouped bodies before the closing tag and says so.
+        body = "Bumps the deps group with 9 updates.\n<details>\n<summary>Release notes</summary>\n<details>\ncut off...\n\n_Description has been truncated_\n"
         self.assertEqual(strip_pr_body(body), "Bumps the deps group with 9 updates.\n")
+
+    def test_unclosed_details_without_truncation_fail(self):
+        # A footer after an unclosed tag (here a release footer) must not vanish silently.
+        for body in ("Summary\n<details>\nnotes\n\nBREAKING CHANGE: drop v1", "Summary\n<details>\n_Description has been truncated_\nFooter"):
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, "unclosed"):
+                strip_pr_body(body)
 
     def test_comments_and_headings_are_removed(self):
         body = "## What's Changed\n\nSummary <!-- inline -->\n<!-- multi\nline -->\n### Notes\nFixes #12"

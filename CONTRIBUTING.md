@@ -159,7 +159,11 @@ title decides the version.
 
 Titles follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/):
 `type(scope): description`, for example `fix(connectors): retry a Slack
-token refresh once`. The `PR Title` check enforces the format. The scope is
+token refresh once`. The `PR Title/Description` check
+([`scripts/check_pr_title.py`](scripts/check_pr_title.py)) enforces the
+format, and also checks the summary above `<!-- reviewer-context -->` in the
+PR description, as described in the
+[PR style guide](docs/pr-style-guide.md#reviewer-context). The scope is
 optional and names the area the change touches, such as `connectors`,
 `config` or `deps`.
 

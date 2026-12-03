@@ -5,12 +5,23 @@ on:
     paths:
       - "scripts/strip_pr_body.py"
       - "scripts/test_strip_pr_body.py"
+      - "scripts/check_pr_body.py"
+      - "scripts/test_check_pr_body.py"
+      - "scripts/check_pr_title.py"
+      - "scripts/test_check_pr_title.py"
+      # The description check's tests run against the real template.
+      - ".github/pull_request_template.md"
       - ".github/workflows/pr-message-tests.yml"
   push:
     branches: [main]
     paths:
       - "scripts/strip_pr_body.py"
       - "scripts/test_strip_pr_body.py"
+      - "scripts/check_pr_body.py"
+      - "scripts/test_check_pr_body.py"
+      - "scripts/check_pr_title.py"
+      - "scripts/test_check_pr_title.py"
+      - ".github/pull_request_template.md"
       - ".github/workflows/pr-message-tests.yml"
   merge_group: {}
 
@@ -25,5 +36,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - name: Test squash message cleanup
-        run: python -m unittest discover -s scripts -p test_strip_pr_body.py
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          # Resolve the newest 3.14.x instead of whatever the runner image
+          # pre-cached: CPython's eMudhra hardening landed in 3.14.10. Not
+          # 3.12: it is security-only, so its newest releases have no Windows
+          # build.
+          python-version: "3.14"
+          check-latest: true
+      - name: Test PR title and description checks and squash message cleanup
+        run: python -m unittest discover -s scripts -p "test_*_pr_*.py"

@@ -1266,10 +1266,27 @@ digest, the environment of each lock in that scope beside them), and records eac
 move; `cog installs` and `cog show-install` show them. The run then names the
 installed Cog by its reference, and its worker is given the binding file and
 the key by reference. `make cog-publish COG=hermes` publishes the Hermes Cog
-the same way; a published Cog carries its `COG.md` and `[tool.cog]` profile,
-which the fake Cogs and `hello` have. At level 1, `make cog-install COG=echo
-PACKAGE=1` installs a package of the directory source by name, through the
-same sequence, with no registry.
+the same way. The catalog lists a published Cog only when it carries a
+`COG.md` and a `[tool.cog]` profile, which `echo` and `hermes` have and the
+other fake Cogs and `hello` do not; without them the indexer counts it
+`non_cog`, and `make cog-install` answers 404 `cog_version_not_found`. At
+level 1, `make cog-install COG=echo PACKAGE=1` installs a package of the
+directory source by name, through the same sequence, with no registry.
+
+The catalog indexes only the repositories in `REGISTRY_REPOS` (`cogs/echo`
+and `cogs/hermes`), and `make cog-publish COG=<path>` publishes to
+`cogs/<folder>`, so a Cog of your own needs its repository added:
+`make api-registry REGISTRY_REPOS=cogs/echo,cogs/hermes,cogs/<folder>`.
+`PG_URL` moves the API's database; give the controller the same one as
+`TRACK`. On a port other than 8000, pass `API_PORT` to `make api-registry`,
+`make controller` (its workers claim against `HUB_URL`, which it sets) and
+`make cog-install`:
+
+```sh
+make api-registry API_PORT=8120 PG_URL=postgresql://collab:collab@127.0.0.1:5432/mine
+make controller API_PORT=8120 TRACK=postgresql://collab:collab@127.0.0.1:5432/mine
+make cog-install API_PORT=8120 COG=127.0.0.1:5050/cogs/echo@sha256:...
+```
 
 **What persists.** The registry's artifacts, in the `registry-data` volume,
 until `make destroy`; the installs, in the hub's database; the pulled
@@ -1453,6 +1470,7 @@ list against Postgres.
 | `make cog-install` ends `fetched`, `bind` failed, naming a variable that is not set | The inventory's model names a key by `auth_ref` the controller's environment lacks | Set `COLLAB_MODEL_API_KEY` before `make controller`, or point `make models` at a model with no key (the fake model) |
 | `make cog-install` ends `bound`, `check` or `materialize` failed | The Cog's worker did not come up, or its `check` said no, against the binding it was given; the reason is on the install | `collab-hub cog show-install ID`, and the worker's `stderr.log` under `.local/runs/install_*/` |
 | `make cog-publish` cannot reach `127.0.0.1:5050` | The dev registry is not up | `make registry` |
+| `make cog-install` answers 404 `cog_version_not_found` for a Cog just published | The catalog has not indexed it: its repository is not in `REGISTRY_REPOS`, it has no `COG.md`, or the next sweep has not run | `curl -s localhost:8000/v1/cogs`; `make api-registry REGISTRY_REPOS=...,cogs/<folder>` |
 | An installed Cog's run fails `WorkerStartFailed` naming no registry | The controller was started without `--registry-plain-http` for the dev registry | `make controller` passes it; a controller started by hand needs it |
 | A launched run stays `SUBMITTED` | No controller is watching the Track | `make controller` in another terminal |
 | `make controller` says a controller named `dev` is running | One controller per id on a Track | Stop the other one, or give this one its own `CONTROLLER_ID` |

@@ -1,8 +1,5 @@
 name: PR message helper tests
 
-# The canonical copy lives in openteams-ai/collab-hub-pack; other repositories
-# vendor it unchanged, so change it there first.
-
 on:
   pull_request:
     paths:
@@ -10,6 +7,8 @@ on:
       - "scripts/test_strip_pr_body.py"
       - "scripts/check_pr_body.py"
       - "scripts/test_check_pr_body.py"
+      - "scripts/check_pr_title.py"
+      - "scripts/test_check_pr_title.py"
       # The description check's tests run against the real template.
       - ".github/pull_request_template.md"
       - ".github/workflows/pr-message-tests.yml"
@@ -20,6 +19,8 @@ on:
       - "scripts/test_strip_pr_body.py"
       - "scripts/check_pr_body.py"
       - "scripts/test_check_pr_body.py"
+      - "scripts/check_pr_title.py"
+      - "scripts/test_check_pr_title.py"
       - ".github/pull_request_template.md"
       - ".github/workflows/pr-message-tests.yml"
   merge_group: {}
@@ -43,5 +44,5 @@ jobs:
           # build.
           python-version: "3.14"
           check-latest: true
-      - name: Test squash message cleanup and description check
-        run: python -m unittest discover -s scripts -p "test_*_pr_body.py"
+      - name: Test PR title and description checks and squash message cleanup
+        run: python -m unittest discover -s scripts -p "test_*_pr_*.py"

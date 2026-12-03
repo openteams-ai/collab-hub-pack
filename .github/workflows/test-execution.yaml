@@ -1,8 +1,8 @@
 name: Test execution
 
-# Runs the collab-hub-execution package's tests + ruff (in execution/). A Postgres
-# service is provided so the Track adapter tests run (they skip without one).
-# Fork-safe: no secrets, read-only checkout.
+# Runs the collab-hub-execution package's tests (in execution/); the prek
+# workflow lints it. A Postgres service is provided so the Track adapter tests
+# run (they skip without one). Fork-safe: no secrets, read-only checkout.
 
 on:
   push:
@@ -53,10 +53,6 @@ jobs:
 
       # -p 3.14: the hub image's minor version, as a uv-managed build (see the
       # workflow's env), not whatever Python the runner happens to ship.
-      - name: Lint
-        working-directory: execution
-        run: uv run -p 3.14 --with ruff ruff check src tests
-
       - name: Test
         working-directory: execution
         run: uv run -p 3.14 --group test pytest

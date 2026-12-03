@@ -1,6 +1,7 @@
 # Git hooks, run with prek (https://prek.j178.dev) or pre-commit; see
 # CONTRIBUTING.md. Ruff picks up its settings from the pyproject.toml nearest
-# each file, so these hooks apply the same rules as running it in api/.
+# each file, so these hooks apply each package's own rules, as running Ruff in
+# that package's directory would.
 
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
@@ -11,10 +12,11 @@ repos:
     rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10  # frozen: v0.17.6
     hooks:
       # Lint, fixing what Ruff safely can, before formatting: a fix can leave
-      # code the formatter then rewrites. Only the API is Ruff-formatted so
-      # far; add another package's src and tests to `files` once it is too.
+      # code the formatter then rewrites.
       - id: ruff-check
         args: [--fix]
-        files: &ruff-files ^api/(src|tests)/
+        files: ^(api|cli|execution|worker)/(src|tests)/
+      # Only the API is Ruff-formatted so far; add another package here once
+      # it has had its own reformat commit (listed in .git-blame-ignore-revs).
       - id: ruff-format
-        files: *ruff-files
+        files: ^api/(src|tests)/

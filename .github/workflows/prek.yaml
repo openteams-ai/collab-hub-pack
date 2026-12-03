@@ -1,10 +1,10 @@
 name: prek
 
-# Runs the Git hooks in .pre-commit-config.yaml (Ruff lint and format on the
-# API, so far) over every file they cover, as `prek run --all-files` does
-# locally. Its own workflow with no path filter, so a hook added for another
-# directory runs here without touching this file. Fork-safe: no secrets,
-# read-only checkout.
+# Runs the Git hooks in .pre-commit-config.yaml (Ruff lint on the Python
+# packages and Ruff format on the API, so far) over every file they cover, as
+# `prek run --all-files` does locally. Its own workflow with no path filter, so
+# a hook added for another directory runs here without touching this file.
+# Fork-safe: no secrets, read-only checkout.
 
 on:
   push:

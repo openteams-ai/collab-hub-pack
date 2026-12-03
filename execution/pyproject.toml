@@ -35,6 +35,7 @@ select = [
     "E",
     "F",
     "I001",
+    "W",
 ]
 
 [tool.pytest.ini_options]

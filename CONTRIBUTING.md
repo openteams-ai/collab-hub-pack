@@ -92,12 +92,14 @@ Running the API by hand needs **all three** dev-auth switches —
 `DEV_AUTH_USER=<name>`. Setting only `DEV_AUTH_USER` authenticates nothing and
 every route answers 401, which is why `make api` is the easier path.
 
-The API is linted and formatted with Ruff, which
-[`.pre-commit-config.yaml`](.pre-commit-config.yaml) runs as Git hooks on the
-files you commit, fixing what it can. The `prek` CI check runs the same hooks
-on every file they cover. The hook's `rev` is the only place the Ruff version
-is pinned, and Dependabot bumps it; if you bump it by hand, update its
-`# frozen:` comment to match. Install
+The Python packages ([`api/`](api/), [`cli/`](cli/),
+[`execution/`](execution/) and [`worker/`](worker/)) are linted with Ruff, and
+the API is also formatted with it.
+[`.pre-commit-config.yaml`](.pre-commit-config.yaml) runs both as Git hooks on
+the files you commit, which fix what they can. The `prek` CI check runs the
+same hooks on every file they cover. The hook's `rev` is the only place the
+Ruff version is pinned, and Dependabot bumps it; if you bump it by hand,
+update its `# frozen:` comment to match. Install
 [prek](https://prek.j178.dev/) (or pre-commit) and the hooks once in your
 clone:
 

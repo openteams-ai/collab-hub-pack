@@ -32,7 +32,8 @@ _NEEDS_PG = pytest.mark.skipif(not TEST_PG, reason="set TEST_POSTGRES_URL to run
 REFERENCE = "hub.example/cogs/echo@sha256:" + "a" * 64
 
 
-@pytest.fixture(params=["memory", "sqlite", pytest.param("postgres", marks=_NEEDS_PG)])
+@pytest.fixture(params=["memory", "sqlite", pytest.param("postgres", marks=_NEEDS_PG),
+                        pytest.param("postgres-dict-rows", marks=_NEEDS_PG)])
 def store(request, tmp_path):
     if request.param == "memory":
         yield InMemoryInstallStore()
@@ -41,9 +42,12 @@ def store(request, tmp_path):
         SqliteInstallStore.ensure_schema(path)
         yield SqliteInstallStore(path)
     else:
+        from psycopg.rows import dict_row
         from psycopg_pool import ConnectionPool
 
-        pool = ConnectionPool(TEST_PG, min_size=1, max_size=4, open=True)
+        # The API reads installs on the hub's shared pool (dict_row); the controller on its own (tuples).
+        kwargs = {"row_factory": dict_row} if request.param == "postgres-dict-rows" else {}
+        pool = ConnectionPool(TEST_PG, min_size=1, max_size=4, open=True, kwargs=kwargs)
         with pool.connection() as conn:
             for statement in ("DROP TABLE IF EXISTS collab_cog_install_events",
                               "DROP TABLE IF EXISTS collab_cog_installs",

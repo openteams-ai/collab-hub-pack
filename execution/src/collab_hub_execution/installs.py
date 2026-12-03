@@ -24,6 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+from .claims import _column
 from .states import INSTALL, CogInstall, InstallState
 from .states._machine import Transition
 
@@ -540,7 +541,8 @@ class PostgresInstallStore:
     @staticmethod
     def _select(connection: Any, where: str, params: tuple) -> list[InstallRow]:
         rows = connection.execute(f"SELECT {', '.join(_COLUMNS)} FROM collab_cog_installs {where}", params).fetchall()
-        return [_row_from(dict(zip(_COLUMNS, r, strict=True))) for r in rows]
+        # The hub's shared pool returns mappings (dict_row), the controller's own pool tuples.
+        return [_row_from({name: _column(r, i, name) for i, name in enumerate(_COLUMNS)}) for r in rows]
 
     def get(self, install_id: str) -> InstallRow | None:
         with self.pool.connection() as connection:
@@ -635,8 +637,13 @@ class PostgresInstallStore:
             rows = connection.execute(
                 "SELECT sequence, install_id, event_type, payload, occurred_at FROM collab_cog_install_events "
                 "WHERE install_id = %s ORDER BY sequence", (install_id,)).fetchall()
-        return tuple(InstallEvent(r[1], r[2], r[3] if isinstance(r[3], dict) else json.loads(r[3]), r[4], r[0])
-                     for r in rows)
+        events = []
+        for r in rows:
+            payload = _column(r, 3, "payload")
+            events.append(InstallEvent(_column(r, 1, "install_id"), _column(r, 2, "event_type"),
+                                       payload if isinstance(payload, dict) else json.loads(payload),
+                                       _column(r, 4, "occurred_at"), _column(r, 0, "sequence")))
+        return tuple(events)
 
     def pending(self) -> tuple[InstallRow, ...]:
         with self.pool.connection() as connection:

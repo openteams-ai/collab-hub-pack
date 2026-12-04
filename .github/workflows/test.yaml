@@ -52,7 +52,7 @@ jobs:
     env:
       COLLAB_HUB_TEST_POSTGRES_URL: postgresql://postgres@localhost:5432/collab_test
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0   # patch-coverage diffs against the base branch
 
@@ -110,7 +110,7 @@ jobs:
     env:
       UV_PYTHON: "3.13"   # overrides api/.python-version
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1

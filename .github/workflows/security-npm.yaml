@@ -92,12 +92,17 @@ jobs:
         with:
           persist-credentials: false
 
-      # The project's own Node, and the npm it bundles, so the audit runs the
-      # same npm as the project's install does. A project without a
-      # .node-version beside its lockfile fails here, by design.
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: node
+
+      # CI's one Node, the hub image's (api/Dockerfile), and the npm it
+      # bundles: every project installs with it, so the audit runs the same
+      # npm as each project's install does.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version-file: ${{ matrix.directory }}/.node-version
+          node-version: ${{ steps.versions.outputs.node }}
 
       # The audit check's own refusals, on synthetic reports and against a
       # registry on localhost, so a regression in it can't wave an advisory

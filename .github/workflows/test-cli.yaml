@@ -13,6 +13,10 @@ on:
     paths:
       - "cli/**"
       - ".github/workflows/test-cli.yaml"
+      # The tool versions the jobs below install (scripts/versions.py).
+      - "scripts/versions.py"
+      - ".github/actions/tool-versions/**"
+      - "api/Dockerfile"
   pull_request: {}   # runs on every PR so it can be a required status check
 
 permissions:
@@ -25,20 +29,41 @@ env:
   UV_PYTHON_PREFERENCE: only-managed
 
 jobs:
+  # The Pythons to test: cli/pyproject.toml's requires-python floor and the
+  # image's Python minor (api/Dockerfile), as scripts/versions.py reads them.
+  versions:
+    name: Python versions
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.versions.outputs.cli_python_matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: cli_python_matrix
+
   test-cli:
+    needs: versions
     name: Test CLI (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.11", "3.14"]
+        python: ${{ fromJSON(needs.versions.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: uv
 
       - name: Install uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
-          version-file: .github/uv.toml
+          version: ${{ steps.versions.outputs.uv }}
           require-checksums: true
 
       - name: Test

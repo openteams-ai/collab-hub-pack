@@ -23,6 +23,12 @@ permissions:
   contents: read
   packages: write
 
+# uv uses only uv-managed CPython builds here, never the runner's system
+# Python: a system 3.14 (ubuntu-26.04 ships 3.14.4) would satisfy a 3.14
+# request without CPython's ssl eMudhra denylist (#285).
+env:
+  UV_PYTHON_PREFERENCE: only-managed
+
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -35,15 +41,25 @@ jobs:
           # `pixi lock` resolves PyPI dependencies in this checkout: the workflow's token stays out of .git/config.
           persist-credentials: false
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      # The uv, pixi and Python minor the hub image ships (api/Dockerfile). Its pixi is the one that runs
+      # every published Cog with `pixi run --locked`, so it is the one that locks them here.
+      - id: versions
+        uses: ./.github/actions/tool-versions
         with:
-          version-file: .github/uv.toml
+          keys: uv pixi python_minor
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: ${{ steps.versions.outputs.uv }}
+          require-checksums: true
+          # A job that can write packages doesn't share a cache.
+          enable-cache: false
 
       - name: Install pixi
         uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
-          pixi-version: v0.84.1
+          pixi-version: ${{ steps.versions.outputs.pixi }}
           run-install: false
 
       - name: Publish each Cog under cogs/
@@ -52,6 +68,7 @@ jobs:
           # The registry credential the publisher presents to GHCR's token endpoint: the workflow's token.
           COLLAB_REGISTRY_CREDENTIAL: ${{ github.actor }}:${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
+          PYTHON_MINOR: ${{ steps.versions.outputs.python_minor }}
         run: |
           set -euo pipefail
           tag="${TAG:-${GITHUB_SHA::7}}"
@@ -67,7 +84,7 @@ jobs:
             # is locked again so its lock, the key of every hub's environment cache, names that environment.
             sed -i -E "s#collab-hub-cog-worker = \{ path = \"[^\"]+\" \}#collab-hub-cog-worker = { git = \"https://github.com/${GITHUB_REPOSITORY}\", rev = \"${GITHUB_SHA}\", subdirectory = \"worker\" }#" "$staged/pixi.toml"
             pixi lock --manifest-path "$staged/pixi.toml"
-            reference="$(uv run --quiet python -m collab_hub_execution.artifacts publish "$staged" \
+            reference="$(uv run --quiet -p "$PYTHON_MINOR" python -m collab_hub_execution.artifacts publish "$staged" \
               "$REGISTRY/$REPOSITORY_ROOT/$name:$tag")"
             echo "published $name as $reference" | tee -a "$GITHUB_STEP_SUMMARY"
           done

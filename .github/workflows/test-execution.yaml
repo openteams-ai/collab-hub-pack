@@ -18,6 +18,10 @@ on:
       - ".github/workflows/test-execution.yaml"
       - ".github/compose.ci.yaml"
       - "scripts/service_image.sh"
+      # The tool versions the jobs below install (scripts/versions.py).
+      - "scripts/versions.py"
+      - ".github/actions/tool-versions/**"
+      - "api/Dockerfile"
   pull_request: {}   # runs on every PR so it can be a required status check
 
 # uv uses only uv-managed CPython builds here, never the runner's system
@@ -81,17 +85,22 @@ jobs:
           exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: uv python_minor
+
       - name: Install uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
-          version-file: .github/uv.toml
+          version: ${{ steps.versions.outputs.uv }}
           require-checksums: true
 
-      # -p 3.14: the hub image's minor version, as a uv-managed build (see the
-      # workflow's env), not whatever Python the runner happens to ship.
+      # The hub image's Python minor (api/Dockerfile), as a uv-managed build
+      # (see the workflow's env), not whatever Python the runner happens to ship.
       - name: Test
         working-directory: execution
-        run: uv run -p 3.14 --group test pytest
+        run: uv run -p ${{ steps.versions.outputs.python_minor }} --group test pytest
 
 
   test-execution-macos:
@@ -106,12 +115,17 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: uv python_minor
+
       - name: Install uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
-          version-file: .github/uv.toml
+          version: ${{ steps.versions.outputs.uv }}
           require-checksums: true
 
       - name: Test
         working-directory: execution
-        run: uv run -p 3.13 --group test pytest
+        run: uv run -p ${{ steps.versions.outputs.python_minor }} --group test pytest

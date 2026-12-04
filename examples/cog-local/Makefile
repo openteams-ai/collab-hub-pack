@@ -5,6 +5,13 @@ ROOT  := $(abspath ../..)
 DEV   := $(ROOT)/dev
 LOCAL := $(CURDIR)/.local
 PORT  ?= 8000
+# The pixi `make env` installs: the one api/Dockerfile ships, which CI installs too.
+PIXI_VERSION := $(shell sed -nE 's|^FROM ghcr\.io/prefix-dev/pixi:v?([0-9.]+).*|\1|p' $(ROOT)/api/Dockerfile)
+# The oldest pixi the Cogs accept: cogs/hermes/pixi.toml's requires-pixi floor.
+PIXI_FLOOR := $(shell sed -nE 's|^requires-pixi *= *">= *([0-9]+(\.[0-9]+)*).*|\1|p' $(ROOT)/cogs/hermes/pixi.toml)
+# The first line of each recipe below that uses them: stop, rather than install or compare against
+# an empty version, if either file changed shape.
+PIXI_VERSIONS_READ = @[ -n "$(PIXI_VERSION)" ] && [ -n "$(PIXI_FLOOR)" ] || { echo "cannot read pixi's version from api/Dockerfile or its floor from cogs/hermes/pixi.toml" >&2; exit 1; }
 
 # The CLI keeps this example's sign-in in a profile of its own, so yours is left alone.
 export COLLAB_HUB_URL        := http://127.0.0.1:$(PORT)
@@ -64,6 +71,7 @@ $(LOCAL):
 # --- 0. what the example needs ------------------------------------------------------------------
 
 env: ## Install what the example uses: the CLI, the hub, Toad, pixi, and Hermes's environment
+	$(PIXI_VERSIONS_READ)
 	@command -v uv >/dev/null || { echo "install uv first: https://docs.astral.sh/uv/getting-started/installation/"; exit 1; }
 	cd $(ROOT)/cli && uv sync --quiet
 	cd $(ROOT)/api && uv sync --quiet
@@ -72,18 +80,19 @@ env: ## Install what the example uses: the CLI, the hub, Toad, pixi, and Hermes'
 	@# pixi 0.82.1 or later: cogs/hermes/pixi.toml requires it (earlier releases trust a compromised CA chain), and
 	@# an older pixi already on PATH would otherwise be kept and then refuse to install that package. Checked with
 	@# ~/.pixi/bin first on PATH, as the install lines below run, so a pixi this installed is found before a new shell.
-	@PATH="$$HOME/.pixi/bin:$$PATH"; { command -v pixi >/dev/null && [ "$$(printf '%s\n' 0.82.1 "$$(pixi --version | cut -d' ' -f2)" | sort -V | head -n1)" = 0.82.1 ]; } \
-	  || { echo "installing pixi 0.85.0 (https://pixi.sh)"; curl -fsSL https://pixi.sh/install.sh | PIXI_VERSION=v0.85.0 bash; }
+	@PATH="$$HOME/.pixi/bin:$$PATH"; { command -v pixi >/dev/null && [ "$$(printf '%s\n' $(PIXI_FLOOR) "$$(pixi --version | cut -d' ' -f2)" | sort -V | head -n1)" = $(PIXI_FLOOR) ]; } \
+	  || { echo "installing pixi $(PIXI_VERSION) (https://pixi.sh)"; curl -fsSL https://pixi.sh/install.sh | PIXI_VERSION=v$(PIXI_VERSION) bash; }
 	PATH="$$HOME/.pixi/bin:$$PATH" pixi install --manifest-path $(ROOT)/cogs/hermes/pixi.toml
 	PATH="$$HOME/.pixi/bin:$$PATH" pixi install --manifest-path $(CURDIR)/cogs/hello/pixi.toml
 	@echo "Ready. If pixi or toad was just installed, or pixi replaced, open a new shell, or put ~/.pixi/bin and ~/.local/bin first on PATH."
 
 tools: ## Check what the example needs: docker, uv, pixi, and toad for `make connect` and `make toad`
+	$(PIXI_VERSIONS_READ)
 	@for tool in docker uv; do command -v $$tool >/dev/null \
 		&& echo "  ok      $$tool" || { echo "  missing $$tool"; missing=1; }; done; \
 	if ! command -v pixi >/dev/null; then echo "  missing pixi"; missing=1; \
-	elif [ "$$(printf '%s\n' 0.82.1 "$$(pixi --version | cut -d' ' -f2)" | sort -V | head -n1)" = 0.82.1 ]; then echo "  ok      pixi"; \
-	else echo "  too old pixi $$(pixi --version | cut -d' ' -f2) at $$(command -v pixi): the Cogs need 0.82.1 or later, and the" \
+	elif [ "$$(printf '%s\n' $(PIXI_FLOOR) "$$(pixi --version | cut -d' ' -f2)" | sort -V | head -n1)" = $(PIXI_FLOOR) ]; then echo "  ok      pixi"; \
+	else echo "  too old pixi $$(pixi --version | cut -d' ' -f2) at $$(command -v pixi): the Cogs need $(PIXI_FLOOR) or later, and the" \
 	     "controller runs the first pixi on PATH (make env installs one to ~/.pixi/bin; put it first)"; missing=1; fi; \
 	command -v toad >/dev/null && echo "  ok      toad" || echo "  missing toad (only for make connect and make toad): make env"; \
 	test -d $(ROOT)/cogs/hermes/.pixi/envs/default && echo "  ok      Hermes's environment" \

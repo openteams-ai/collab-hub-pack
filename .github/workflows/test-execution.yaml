@@ -16,6 +16,8 @@ on:
       - "dev/fake-model/**"
       - "dev/fake-agent/**"
       - ".github/workflows/test-execution.yaml"
+      - ".github/compose.ci.yaml"
+      - "scripts/service_image.sh"
   pull_request: {}   # runs on every PR so it can be a required status check
 
 # uv uses only uv-managed CPython builds here, never the runner's system
@@ -25,11 +27,35 @@ env:
   UV_PYTHON_PREFERENCE: only-managed
 
 jobs:
+  # The service images below, read from .github/compose.ci.yaml, where
+  # Dependabot keeps them current: no Dependabot ecosystem reads a workflow's
+  # `services:`, and a job's services start before its steps, so the image
+  # comes from this job through `needs`.
+  ci-images:
+    name: CI images
+    runs-on: ubuntu-latest
+    outputs:
+      postgres: ${{ steps.read.outputs.postgres }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/compose.ci.yaml
+            /scripts/service_image.sh
+      - id: read
+        name: Read the service images
+        run: |
+          postgres="$(scripts/service_image.sh .github/compose.ci.yaml postgres)"
+          echo "postgres=${postgres}" >> "$GITHUB_OUTPUT"
+
   test-execution:
+    needs: ci-images
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16.16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+        image: ${{ needs.ci-images.outputs.postgres }}
         env:
           POSTGRES_PASSWORD: pw
           POSTGRES_DB: track
@@ -43,6 +69,16 @@ jobs:
     env:
       TEST_POSTGRES_URL: postgresql://postgres:pw@localhost:5432/track
     steps:
+      # A job skipped because ci-images failed would count as passing for a
+      # required check, and an empty service image just doesn't start the
+      # service, so this job runs anyway and fails here instead. (Cancelling
+      # the run while ci-images is still going does skip it; rerun before
+      # merging.)
+      - name: Check the service images were read
+        if: needs.ci-images.result != 'success'
+        run: |
+          echo "::error::ci-images failed, so the Postgres service has no image"
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv

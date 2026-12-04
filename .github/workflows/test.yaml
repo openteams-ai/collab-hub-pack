@@ -17,6 +17,8 @@ on:
     paths:
       - "api/**"
       - ".github/workflows/test.yaml"
+      - ".github/compose.ci.yaml"
+      - "scripts/service_image.sh"
       # The admin-ui job's audit check.
       - "scripts/check_npm_audit.py"
       - "scripts/tests/test_check_npm_audit.py"
@@ -30,7 +32,31 @@ env:
   UV_PYTHON_PREFERENCE: only-managed
 
 jobs:
+  # The service images below, read from .github/compose.ci.yaml, where
+  # Dependabot keeps them current: no Dependabot ecosystem reads a workflow's
+  # `services:`, and a job's services start before its steps, so the image
+  # comes from this job through `needs`.
+  ci-images:
+    name: CI images
+    runs-on: ubuntu-latest
+    outputs:
+      postgres: ${{ steps.read.outputs.postgres }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/compose.ci.yaml
+            /scripts/service_image.sh
+      - id: read
+        name: Read the service images
+        run: |
+          postgres="$(scripts/service_image.sh .github/compose.ci.yaml postgres)"
+          echo "postgres=${postgres}" >> "$GITHUB_OUTPUT"
+
   test:
+    needs: ci-images
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     # A real database, so the live-Postgres tests run here and do not skip:
     # migrations, row locks and transaction rollbacks are what a fake cannot
@@ -38,7 +64,7 @@ jobs:
     # reachable only from the runner; there is no password to hard-code.
     services:
       postgres:
-        image: postgres:16.16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+        image: ${{ needs.ci-images.outputs.postgres }}
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_DB: collab_test
@@ -52,6 +78,16 @@ jobs:
     env:
       COLLAB_HUB_TEST_POSTGRES_URL: postgresql://postgres@localhost:5432/collab_test
     steps:
+      # A job skipped because ci-images failed would count as passing for a
+      # required check, and an empty service image just doesn't start the
+      # service, so this job runs anyway and fails here instead. (Cancelling
+      # the run while ci-images is still going does skip it; rerun before
+      # merging.)
+      - name: Check the service images were read
+        if: needs.ci-images.result != 'success'
+        run: |
+          echo "::error::ci-images failed, so the Postgres service has no image"
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0   # patch-coverage diffs against the base branch

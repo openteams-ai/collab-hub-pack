@@ -11,6 +11,9 @@
 # Profiles keep the heavy pieces optional: a contributor working on a router
 # needs none of this, and one working on the web surface needs Keycloak but
 # not the connector fakes.
+#
+# Every image is pinned by exact tag and by its multi-arch index digest, which
+# Dependabot's docker-compose entry moves together; see .github/dependabot.yml.
 
 name: collab-hub-dev
 
@@ -19,7 +22,7 @@ services:
   # Without it those endpoints answer 503 rather than failing loudly, so it is
   # the first thing to start when something "works but returns nothing".
   postgres:
-    image: postgres:16.16-alpine
+    image: postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     environment:
       POSTGRES_USER: collab
       POSTGRES_PASSWORD: collab
@@ -42,7 +45,7 @@ services:
   # is maintained, Apache-2.0, pullable without an account, and speaks the part of
   # S3 the frame store uses — conditional writes (`If-Match`) included.
   s3:
-    image: chrislusf/seaweedfs:4.55
+    image: chrislusf/seaweedfs:4.55@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9
     # One process serves the master, a volume server, the filer and the S3 API.
     # `-volume.max` has to leave room for the volumes the filer grows on first
     # write; too low and a PUT fails with "no writable volumes".
@@ -64,7 +67,7 @@ services:
   # One-shot: create the bucket the API expects, then exit. The AWS CLI speaks to
   # any S3, so nothing here is tied to the server that serves it.
   s3-init:
-    image: amazon/aws-cli:2.42.5
+    image: amazon/aws-cli:2.42.5@sha256:4e569d37c0b93893f660946f9b00a442b1172b1c4ba86338a3a1af3937ed62b5
     depends_on:
       s3:
         condition: service_healthy
@@ -86,7 +89,7 @@ services:
   # Google or GitHub identity provider you wire up by hand survives
   # `make down` the same way Postgres rows do; `make destroy` is what resets.
   keycloak:
-    image: quay.io/keycloak/keycloak:26.8
+    image: quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
     profiles: ["auth"]
     command: ["start-dev", "--import-realm"]
     environment:
@@ -134,7 +137,7 @@ services:
 
   # Single-port front door for Apollo Desktop. See dev/proxy/Caddyfile.
   hub-proxy:
-    image: caddy:2-alpine
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     profiles: ["desktop"]
     depends_on:
       keycloak:
@@ -156,7 +159,7 @@ services:
   # Stand-ins for Google and Slack. Same files the kind smoke tests use, so a
   # smoke that passes here passes there. Stdlib only — no image build.
   fake-google:
-    image: python:3.15-slim
+    image: python:3.15.2-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
     profiles: ["fakes"]
     command: ["python", "/app/fake_google_drive_app.py"]
     working_dir: /app
@@ -166,7 +169,7 @@ services:
       - ../scripts/testdata:/app:ro
 
   fake-slack:
-    image: python:3.15-slim
+    image: python:3.15.2-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
     profiles: ["fakes"]
     command: ["python", "/app/fake_slack_app.py"]
     working_dir: /app
@@ -176,7 +179,7 @@ services:
       - ../scripts/testdata:/app:ro
 
   fake-github:
-    image: python:3.15-slim
+    image: python:3.15.2-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
     profiles: ["fakes"]
     command: ["python", "/app/fake_github_app.py"]
     working_dir: /app
@@ -189,7 +192,7 @@ services:
   # must point at the origin the API (on your machine) reaches it through, hence
   # --public-url with the published port.
   fake-graph:
-    image: python:3.15-slim
+    image: python:3.15.2-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
     profiles: ["fakes"]
     command:
       [

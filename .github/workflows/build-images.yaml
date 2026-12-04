@@ -89,9 +89,10 @@ jobs:
           # so no Dockerfile change is needed for a GHCR-only custom build.
           build-contexts: |
             projectroot=.
-          # Always re-resolve the base images, so a rebuild picks up a base
-          # image republished under the same tag (a ca-certificates fix, say)
-          # rather than a stale local layer.
+          # The Dockerfile pins each base by digest, so the digest decides the
+          # base, not this, and a base republished under the same tag normally
+          # arrives as a Dependabot digest PR. With every base pinned, pull changes
+          # nothing; it stays so the build doesn't depend on that.
           pull: true
           load: true
           push: false
@@ -116,10 +117,9 @@ jobs:
           build-contexts: |
             projectroot=.
           # Same inputs as Build, so its layers normally come from Build's cache.
-          # BuildKit re-resolves the base tags against the registry here, with
-          # or without pull, so a base republished in the minutes since Build
-          # would be pushed without having been checked. Closing that would
-          # need a push of the checked image itself; pull stays for parity.
+          # The Dockerfile pins each base by digest, so this resolves the same
+          # bases Build checked, even if one is republished in between; pull
+          # stays for parity.
           pull: true
           push: true
           tags: ${{ steps.meta.outputs.tags }}

@@ -16,8 +16,9 @@ echo "== ensure kind cluster '${CLUSTER}'"
 kind get clusters 2>/dev/null | grep -qx "$CLUSTER" || kind create cluster --name "$CLUSTER"
 
 echo "== build + load the E2E image (context: repo root)"
-# --pull: re-resolve the base image, so a rebuild picks up one republished under the
-# same tag (a ca-certificates fix, say) rather than a stale local layer.
+# The Dockerfile pins its base by digest, which decides the base; a republished
+# image arrives as a Dependabot digest PR. With the base pinned, --pull changes
+# nothing; it stays so the build doesn't depend on that.
 docker build --pull -t "$IMAGE" -f "$HERE/Dockerfile" "$ROOT"
 kind load docker-image "$IMAGE" --name "$CLUSTER"
 

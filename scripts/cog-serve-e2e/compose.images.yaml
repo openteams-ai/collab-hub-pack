@@ -1,0 +1,20 @@
+# The third-party images run.sh and conformance.sh start, pinned by exact tag
+# and digest (the multi-arch index digest, or the manifest digest where an
+# image is single-platform, as zot and conformance are). Nothing runs this file
+# with docker compose: it is compose-shaped so that Dependabot's docker-compose
+# entry reads it and moves tag and digest together, and the scripts read each
+# image back with image_for (images.sh). zot publishes one image per
+# architecture.
+services:
+  httpd:
+    image: httpd:2.4.71-alpine@sha256:32bd0639bcc4917ef1fd9363a1d9dd2dd9c498565118b062a10d51e43a5c3a24
+  registry:
+    image: registry:2.8.3@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+  zot-amd64:
+    image: ghcr.io/project-zot/zot-linux-amd64:v2.1.2@sha256:073f30d99fbdbcd8869334231c9ca45c75e535e4bdc6e28cc8a1541abe7a3f71
+  zot-arm64:
+    image: ghcr.io/project-zot/zot-linux-arm64:v2.1.2@sha256:c3fc47782d98b731d5928a24182b495e28cc92f9dcf1d5317f7dbd632e10bf30
+  caddy:
+    image: caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+  conformance:
+    image: ghcr.io/opencontainers/distribution-spec/conformance:v1.1.0@sha256:287c9c1cb6511da2789b5c2dc3f0f8285c2fb73e031a634f86dccd52556a6ca5

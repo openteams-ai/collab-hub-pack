@@ -1,0 +1,13 @@
+# The images CI runs as service containers, pinned by exact tag and multi-arch
+# index digest. Nothing runs this file with docker compose: it is
+# compose-shaped so that Dependabot's docker-compose entry reads it (no
+# Dependabot ecosystem reads a workflow's `services:`) and moves tag and
+# digest together. Each workflow that needs one reads it in a small job
+# (scripts/service_image.sh) and passes it to `services:` through `needs`.
+#
+# CI's Postgres is the Debian image; dev/compose.yaml runs the Alpine one.
+# Both are in the same Dependabot entry and group, so a patch for both
+# normally arrives in one PR; a Postgres major moves both by hand (#300).
+services:
+  postgres:
+    image: postgres:16.16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a

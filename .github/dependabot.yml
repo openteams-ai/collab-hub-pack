@@ -1,12 +1,23 @@
-# Dependabot covers every lockfile and pinned tool in the repo, not only the
-# ones it finds by default (/api and /api/admin-ui), plus the images in
-# dev/compose.yaml. The seven pixi.lock files (cogs/hermes, dev/cogs/*,
+# Dependabot covers more than the manifests it finds by default (/api and
+# /api/admin-ui): the uv lockfiles and the E2E image's hashed
+# requirements.txt, both npm projects, the images in the Dockerfiles and the
+# compose files (dev/compose.yaml, and the compose-shaped pin lists for CI's
+# service containers and the cog-serve E2E's images), the actions, and the Git
+# hooks. The seven pixi.lock files (cogs/hermes, dev/cogs/*,
 # examples/cog-local/cogs/hello) have no Dependabot ecosystem and are refreshed
 # by hand with `pixi update`. The oras version and sha256 ARGs in
 # scripts/cog-serve-e2e/Dockerfile are bumped by hand too: Dependabot does not
-# read ARGs. Minor and patch version updates arrive grouped per ecosystem (one
-# PR per directory a month); majors and security updates come on their own, so
-# each gets its own review.
+# read ARGs.
+#
+# Every entry runs monthly, and also right after any change to this file
+# lands on main. Minor and patch version updates arrive grouped per ecosystem
+# (one PR per directory a month); majors and security updates come on their
+# own, so each gets its own review.
+#
+# Cooldown: a version update waits 3 days after its release, so a release that
+# is pulled within days never reaches a PR. Security updates never wait. The
+# Docker entries set 0; see the docker entry. For images, CI, the image build
+# and the Cog lock checks are what stand between a bad release and main.
 version: 2
 updates:
   - package-ecosystem: uv
@@ -15,8 +26,13 @@ updates:
       - /cli
       - /execution
       - /worker
+      # requirements.txt, compiled from requirements.in with hashes: Dependabot
+      # re-runs the `uv pip compile` command in its header.
+      - /scripts/cog-execution-e2e
     schedule:
       interval: monthly
+    cooldown:
+      default-days: 3
     commit-message:
       prefix: build
       include: scope
@@ -30,6 +46,8 @@ updates:
       - /scripts/release/semantic-release
     schedule:
       interval: monthly
+    cooldown:
+      default-days: 3
     commit-message:
       prefix: build
       include: scope
@@ -37,6 +55,9 @@ updates:
       npm-minor-and-patch:
         applies-to: version-updates
         update-types: ["minor", "patch"]
+  # Every third-party image here and in the docker-compose entry is pinned by
+  # tag and digest; Dependabot moves the two together, and a same-tag republish
+  # normally arrives as a digest-only PR.
   - package-ecosystem: docker
     directories:
       - /api
@@ -44,22 +65,58 @@ updates:
       - /scripts/cog-serve-e2e
     schedule:
       interval: monthly
+    # 0, not 3. Dependabot can date only Docker Hub tags, and even those PRs
+    # warned "Cooldown could not be applied" (#378); ghcr.io and quay.io images
+    # never get a date. At 0 it doesn't try, so it doesn't warn. To restore 3,
+    # set it with an `exclude:` listing the non-Docker Hub images, and check
+    # that the next Docker Hub PR carries no warning.
+    cooldown:
+      default-days: 0
     commit-message:
       prefix: build
       include: scope
+    # Review a grouped PR for /api as a toolchain change, not a routine bump: it
+    # can move the Python, Node and pixi images together, and that pixi runs
+    # every Cog in production. uv comes in PRs of its own: a uv bump may need
+    # setup-uv bumped (its checksum) and, for a 0.x minor, the four uv_build
+    # ranges moved, which mustn't hold the other images' patches back.
     groups:
       docker-minor-and-patch:
         applies-to: version-updates
         update-types: ["minor", "patch"]
+        exclude-patterns: ["astral-sh/uv"]
+    # Holds the next Node major back until it becomes LTS, in the second half
+    # of October; from Node 27 on, major NN is released and becomes LTS in
+    # 20NN. On or after 31 October, once that year's major is LTS, move the
+    # bound up one (">= 28" in 2027). Dependabot runs as soon as this file
+    # changes, so merging that edit proposes the new major at once, as its own
+    # PR. Only api/Dockerfile has a Node image.
+    ignore:
+      - dependency-name: node
+        versions: [">= 27"]
   - package-ecosystem: docker-compose
     directories:
       - /dev
+      # compose.images.yaml: the cog-serve E2E's images, which run.sh and
+      # conformance.sh read back. Compose-shaped because the docker ecosystem
+      # reads YAML only from Kubernetes manifests and Helm values.
+      - /scripts/cog-serve-e2e
+      # compose.ci.yaml: CI's service containers (Postgres), which the
+      # workflows read back; no ecosystem reads a workflow's `services:`.
+      - /.github
     schedule:
       interval: monthly
+    # 0, not 3, as for the docker entry above.
+    cooldown:
+      default-days: 0
     commit-message:
       prefix: build
       include: scope
     groups:
+      # zot publishes one image per architecture; keep both in one PR, majors
+      # included, so the arm64 image never lags the amd64 one CI tests.
+      zot:
+        patterns: ["*zot-linux-*"]
       docker-compose-minor-and-patch:
         applies-to: version-updates
         update-types: ["minor", "patch"]
@@ -75,6 +132,8 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    cooldown:
+      default-days: 3
     commit-message:
       prefix: ci
       include: scope
@@ -89,6 +148,8 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    cooldown:
+      default-days: 3
     commit-message:
       prefix: ci
       include: scope

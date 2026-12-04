@@ -28,6 +28,7 @@ on:
       - "cli/**"
       - "execution/**"
       - "scripts/smoke_frames_common.sh"
+      - "scripts/service_image.sh"
       - "scripts/smoke_frames_http.py"
       - "scripts/smoke_frames_mcp.py"
       - "scripts/keycloak_login_browser.py"

@@ -13,9 +13,9 @@ CLUSTER_NAME="${CLUSTER_NAME:-}"
 PYTHON_BIN="$(resolve_python "${PYTHON_BIN:-}")"
 # SeaweedFS serves the S3 API here, as it does in dev/compose.yaml: MinIO's images
 # left Docker Hub (#114, #115) and then quay.io, and cannot be pulled at all.
-S3_IMAGE="${S3_IMAGE:-chrislusf/seaweedfs:4.47}"
+S3_IMAGE="${S3_IMAGE:-$(compose_image s3)}"
 # The AWS CLI speaks to any S3, so the bucket is created the same way anywhere.
-AWS_CLI_IMAGE="${AWS_CLI_IMAGE:-amazon/aws-cli:2.37.3}"
+AWS_CLI_IMAGE="${AWS_CLI_IMAGE:-$(compose_image s3-init)}"
 S3_ACCESS_KEY="${S3_ACCESS_KEY:-devaccesskey}"
 S3_SECRET_KEY="${S3_SECRET_KEY:-devsecretkey}"
 BUCKET="${BUCKET:-frames}"

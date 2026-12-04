@@ -550,15 +550,27 @@ def make_router(
         PKCE verifier, neither of which a log line carries.
         """
 
+        code = request.query_params.get("code")
+        state = request.query_params.get("state", "")
         transient_value = request.cookies.get(TRANSIENT_COOKIE)
         transient = surface.codec.decode(TRANSIENT_PURPOSE, transient_value) if transient_value else None
         if transient is None:
+            # Back can revisit a completed callback after sign-in clears the
+            # transient cookie. Only an existing live session may go Home.
+            # The callback parameters cannot mint or renew that session.
+            if (
+                transient_value is None
+                and code
+                and state
+                and "error" not in request.query_params
+                and await get_web_session(request) is not None
+            ):
+                return _redirect(f"{_root_path(request)}{DEFAULT_SIGNIN_TARGET}")
             return _failed_sign_in(request, "missing or invalid transient state cookie")
         if request.query_params.get("error"):
             # The IdP refused (person cancelled, consent denied, ...). Never
             # echo the error text; it is attacker-writable via the URL.
             return _failed_sign_in(request, "authorization server returned an error")
-        state = request.query_params.get("state", "")
         expected_state = transient.get("state", "")
         # Bytes, not str: compare_digest raises TypeError on non-ASCII
         # strings, and `state` is attacker-writable via the URL — a mismatch
@@ -569,7 +581,6 @@ def make_router(
             or not secrets.compare_digest(state.encode(), expected_state.encode())
         ):
             return _failed_sign_in(request, "state mismatch")
-        code = request.query_params.get("code")
         if not code:
             return _failed_sign_in(request, "no authorization code in callback")
         try:

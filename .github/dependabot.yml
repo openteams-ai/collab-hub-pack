@@ -10,14 +10,19 @@
 # read ARGs.
 #
 # Every entry runs monthly, and also right after any change to this file
-# lands on main. Minor and patch version updates arrive grouped per ecosystem
-# (one PR per directory a month); majors and security updates come on their
-# own, so each gets its own review.
+# lands on main. Minor and patch version updates arrive grouped (one PR per
+# entry and group a month, across the entry's directories); majors and
+# security updates come on their own, so each gets its own review, except
+# where a group says why its members move together (zot), and uv, which is
+# kept out of its group (see the docker entry).
 #
 # Cooldown: a version update waits 3 days after its release, so a release that
 # is pulled within days never reaches a PR. Security updates never wait. The
 # Docker entries set 0; see the docker entry. For images, CI, the image build
 # and the Cog lock checks are what stand between a bad release and main.
+#
+# Where every version lives, and how to bump the ones Dependabot can't read:
+# docs/dependency-versions.md.
 version: 2
 updates:
   - package-ecosystem: uv

@@ -228,7 +228,7 @@ KC_CONNECTOR_ENV := \
         keycloak-admin realm-import broker-role idp-google idp-github idp-microsoft idp-list \
         token sub whoami seed-org psql \
         kind-up kind-cluster kind-image kind-redeploy kind-forward kind-logs \
-        kind-smoke kind-down test lint clean op submit run-events controller models fake-model
+        kind-smoke kind-down test lint versions clean op submit run-events controller models fake-model
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*?## "; \
@@ -699,6 +699,11 @@ lint: ## Lint the Helm chart and validate the rendered manifests
 	helm template $(ROOT)/helm/collab-hub | kubeconform -strict -ignore-missing-schemas -
 	helm template $(ROOT)/helm/collab-hub -f $(ROOT)/helm/collab-hub/ci/cogs-values.yaml | kubeconform -strict -ignore-missing-schemas -
 	$(ROOT)/scripts/chart_render_tests.sh
+
+# Its own target, not part of lint: it reads no chart, and needs only uv. PyYAML
+# comes from api/uv.lock, as in CI's Version consistency job.
+versions: ## Check that the version copies kept on purpose agree (scripts/versions.py check)
+	cd $(ROOT) && uv run --project api --frozen python scripts/versions.py check
 
 clean: ## Remove local frame content and caches (leaves docker volumes alone)
 	rm -rf $(LOCAL)

@@ -77,15 +77,25 @@ updates:
       prefix: build
       include: scope
     # Review a grouped PR for /api as a toolchain change, not a routine bump: it
-    # can move the Python, Node and pixi images together, and that pixi runs
-    # every Cog in production. uv comes in PRs of its own: a uv bump may need
-    # setup-uv bumped (its checksum) and, for a 0.x minor, the four uv_build
-    # ranges moved, which mustn't hold the other images' patches back.
+    # can move the Python and Node images together. uv comes in PRs of its own:
+    # a uv bump may need setup-uv bumped (its checksum) and, for a 0.x minor,
+    # the four uv_build ranges moved, which mustn't hold the other images'
+    # patches back.
     groups:
+      # pixi runs every Cog in production, and the Cog-execution E2E image
+      # copies the hub image's pixi, tag and digest, which versions.py check
+      # holds equal. So every pixi update, digest-only and majors included,
+      # comes as one PR for both Dockerfiles (a group with update-types would
+      # leave digest-only ones per directory). The group below excludes pixi:
+      # a group with no patterns never yields a dependency to a more specific
+      # group, so it would take pixi too.
+      pixi:
+        applies-to: version-updates
+        patterns: ["prefix-dev/pixi"]
       docker-minor-and-patch:
         applies-to: version-updates
         update-types: ["minor", "patch"]
-        exclude-patterns: ["astral-sh/uv"]
+        exclude-patterns: ["astral-sh/uv", "prefix-dev/pixi"]
     # Holds the next Node major back until it becomes LTS, in the second half
     # of October; from Node 27 on, major NN is released and becomes LTS in
     # 20NN. On or after 31 October, once that year's major is LTS, move the

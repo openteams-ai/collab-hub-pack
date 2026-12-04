@@ -147,7 +147,10 @@ jobs:
             --fail-under 90
 
   # A separate job rather than a matrix, so the required `test` check keeps its
-  # name. Coverage is enforced once, above.
+  # name. Coverage is enforced once, above. Its name restates the floor its
+  # Python comes from, since branch protection requires it by name:
+  # versions.py check holds the two equal, so raising the floor means renaming
+  # it here and in the required checks.
   test-python-floor:
     name: Test (Python 3.13)
     runs-on: ubuntu-latest

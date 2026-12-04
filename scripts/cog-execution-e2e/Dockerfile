@@ -3,8 +3,8 @@
 # the Cog's artifact with the package's puller, its container serves the package with pixi) and the Op
 # driver's (the Job overrides the command). Build context is the repo root.
 # The hub image's pixi, api/Dockerfile's tag and index digest: this image stands in for the hub's as the
-# worker pod's, so the E2E runs each Cog with the pixi production runs it with. Both sit in the docker
-# entry's minor-and-patch group, so Dependabot moves them in one PR.
+# worker pod's, so the E2E runs each Cog with the pixi production runs it with. versions.py check holds
+# the two equal, and Dependabot's pixi group moves both in one PR.
 FROM ghcr.io/prefix-dev/pixi:0.85.0-bookworm-slim@sha256:28ca2b238160f7fc3d693c4711b5c0286dec45e8d78321c7853209cfe6762bee AS pixi
 # At least 3.14.10: the first 3.14 whose ssl module refuses the compromised
 # eMudhra intermediates whatever trust store it is handed (#285).

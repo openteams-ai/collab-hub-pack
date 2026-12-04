@@ -249,6 +249,7 @@ requires-dist = [
 provides-extras = ["postgres"]
 
 [package.metadata.requires-dev]
+op = [{ name = "pyyaml", specifier = ">=6.0" }]
 test = [
     { name = "psycopg", extras = ["binary", "pool"], specifier = ">=3.1" },
     { name = "pytest", specifier = ">=8.3.0" },

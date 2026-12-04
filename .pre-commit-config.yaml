@@ -1,0 +1,22 @@
+# Git hooks, run with prek (https://prek.j178.dev) or pre-commit; see
+# CONTRIBUTING.md. Ruff picks up its settings from the pyproject.toml nearest
+# each file, so these hooks apply each package's own rules, as running Ruff in
+# that package's directory would.
+
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    # The repo's one Ruff version pin: no lockfile pins Ruff, so local runs and
+    # CI both get the Ruff named here. Keep the `# frozen:` comment: Dependabot
+    # reads the version from it, and without it would move rev to the head of
+    # ruff-pre-commit's default branch.
+    rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10  # frozen: v0.17.6
+    hooks:
+      # Lint, fixing what Ruff safely can, before formatting: a fix can leave
+      # code the formatter then rewrites.
+      - id: ruff-check
+        args: [--fix]
+        files: ^(api|cli|execution|worker)/(src|tests)/
+      # Only the API is Ruff-formatted so far; add another package here once
+      # it has had its own reformat commit (listed in .git-blame-ignore-revs).
+      - id: ruff-format
+        files: ^api/(src|tests)/

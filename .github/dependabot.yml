@@ -82,3 +82,17 @@ updates:
       actions-minor-and-patch:
         applies-to: version-updates
         update-types: ["minor", "patch"]
+  # The Git hooks in .pre-commit-config.yaml, including Ruff, whose only pin is
+  # the hook's. Each hook is pinned by SHA with a `# frozen: vX.Y.Z` comment,
+  # which Dependabot moves to the SHA of the new tag along with the comment.
+  - package-ecosystem: pre-commit
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: ci
+      include: scope
+    groups:
+      pre-commit-minor-and-patch:
+        applies-to: version-updates
+        update-types: ["minor", "patch"]

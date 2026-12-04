@@ -6,6 +6,10 @@
 # At least 3.14.10: the first 3.14 whose ssl module refuses the compromised eMudhra intermediates
 # whatever trust store it is handed (#285).
 FROM python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS python
+# CI installs this uv too (scripts/versions.py), through setup-uv with require-checksums, which
+# accepts only a checksum bundled in its own pinned release. Before merging a uv bump, check that
+# the pinned setup-uv lists the new version in its src/download/checksum/known-checksums.json; if
+# not, bump setup-uv in the same PR, or every "Install uv" step fails with "No bundled checksum".
 FROM ghcr.io/astral-sh/uv:0.13.11@sha256:1ea230654c80de5037be1cee4885211349a1cbae3606d4d69c9bd975783759e1 AS uv
 # At least 26.12.1: the first Node 26 whose bundled root store drops the compromised eMudhra
 # roots (released 2026-10-21; 22.23.4 and 24.22.1 on the older lines).

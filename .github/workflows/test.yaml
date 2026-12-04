@@ -22,6 +22,12 @@ on:
       # The admin-ui job's audit check.
       - "scripts/check_npm_audit.py"
       - "scripts/tests/test_check_npm_audit.py"
+      # The release-tooling job.
+      - "scripts/release/semantic-release/**"
+      - ".releaserc.json"
+      # The tool versions the jobs below install (scripts/versions.py).
+      - "scripts/versions.py"
+      - ".github/actions/tool-versions/**"
   pull_request: {}   # runs on every PR so it can be a required status check
   merge_group: {}    # and on each merge-queue group; a required check that never reports there blocks the queue
 
@@ -92,10 +98,15 @@ jobs:
         with:
           fetch-depth: 0   # patch-coverage diffs against the base branch
 
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: uv
+
       - name: Install uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
-          version-file: .github/uv.toml
+          version: ${{ steps.versions.outputs.uv }}
           require-checksums: true
 
       - name: Run tests with coverage
@@ -141,18 +152,28 @@ jobs:
   # A separate job rather than a matrix, so the required `test` check keeps its
   # name. Coverage is enforced once, above.
   test-python-floor:
-    name: Test (Python 3.13)
+    name: Test (Python floor)
     runs-on: ubuntu-latest
-    env:
-      UV_PYTHON: "3.13"   # overrides api/.python-version
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: uv api_python_floor
 
       - name: Install uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
-          version-file: .github/uv.toml
+          version: ${{ steps.versions.outputs.uv }}
           require-checksums: true
+
+      # The oldest Python api/pyproject.toml's requires-python allows,
+      # overriding api/.python-version for every uv command below.
+      - name: Use the floor Python
+        env:
+          FLOOR: ${{ steps.versions.outputs.api_python_floor }}
+        run: echo "UV_PYTHON=${FLOOR}" >> "$GITHUB_ENV"
 
       - name: Run tests
         working-directory: api
@@ -166,9 +187,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: node
+
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version-file: api/admin-ui/.node-version
+          node-version: ${{ steps.versions.outputs.node }}
           cache: npm
           cache-dependency-path: api/admin-ui/package-lock.json
 
@@ -205,3 +231,51 @@ jobs:
       - name: Build
         working-directory: api/admin-ui
         run: npm run build
+
+  release-tooling:
+    # semantic-release.yml first installs and runs semantic-release on a push
+    # to main, after a merge. This installs the same lockfile with the same
+    # Node (api/Dockerfile's) on every PR and loads semantic-release and every
+    # plugin .releaserc.json names, so a Node major, or a semantic-release or
+    # plugin bump, that breaks the release tooling fails here first.
+    name: Release tooling
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: node
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ steps.versions.outputs.node }}
+
+      # As semantic-release.yml installs it, plus --engine-strict, so a package
+      # whose `engines` excludes this Node fails here.
+      - name: Install semantic-release
+        working-directory: scripts/release/semantic-release
+        run: npm ci --ignore-scripts --engine-strict --no-audit --no-fund
+
+      # `semantic-release --version` returns before loading any plugin, so
+      # import each instead: a missing or broken one exits non-zero.
+      - name: Load semantic-release and its plugins
+        working-directory: scripts/release/semantic-release
+        run: |
+          node --input-type=module - <<'EOF'
+          import { readFile } from "node:fs/promises";
+          const config = JSON.parse(await readFile("../../../.releaserc.json", "utf8"));
+          const modules = new Set(["semantic-release"]);
+          for (const entry of config.plugins) {
+            const [name, options] = Array.isArray(entry) ? entry : [entry, {}];
+            modules.add(name);
+            if (options?.preset) modules.add(`conventional-changelog-${options.preset}`);
+          }
+          for (const name of modules) {
+            await import(name);
+            console.log(`loaded ${name}`);
+          }
+          EOF

@@ -109,6 +109,21 @@ jobs:
           collab-hub-api:check
           /checks/check_emudhra_trust.py --require-hardened-python
 
+      # The image's pixi launches every Cog it ships with `pixi run --locked`
+      # on read-only packages, so it must accept each lock as current: a pixi
+      # bump that rejects older locks fails here, not in production. Every Cog
+      # under /opt/collab-hub/cogs, so one added later is checked too. Root
+      # and a /tmp cache only because the image's cache path is a
+      # chart-mounted volume; `lock --check` only reads the packages.
+      - name: The image's pixi accepts the Cog locks it ships
+        run: |
+          docker run --rm --user root -e PIXI_CACHE_DIR=/tmp/pixi-cache --entrypoint sh collab-hub-api:check -c '
+            set -e
+            for manifest in /opt/collab-hub/cogs/*/pixi.toml; do
+              echo "pixi lock --check --manifest-path $manifest"
+              pixi lock --check --manifest-path "$manifest"
+            done'
+
       - name: Push
         if: ${{ github.event_name != 'pull_request' }}
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0

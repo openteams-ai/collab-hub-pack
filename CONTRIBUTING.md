@@ -64,12 +64,14 @@ The Cog packages ([`cogs/`](cogs/), [`dev/cogs/`](dev/cogs/) and the
 releases trust the same compromised CA chain. Update via `pixi self-update` or
 the package manager you installed it with.
 
-The tool versions CI installs each live in one file, so a bump is a one-line
-change: uv in [`.github/uv.toml`](.github/uv.toml), pixi in
-[`.github/pixi-version`](.github/pixi-version), and Node in the `.node-version`
-beside each package that needs it ([`api/admin-ui/`](api/admin-ui/) and
-[`scripts/release/semantic-release/`](scripts/release/semantic-release/)).
-Dependabot bumps action and image versions, not these.
+CI installs the uv, Node and pixi that [`api/Dockerfile`](api/Dockerfile)
+ships, reading each from the Dockerfile
+([`scripts/versions.py`](scripts/versions.py)), and tests the CLI, worker and
+execution packages on its Python minor, so a Dependabot bump of the image
+moves CI with it. A uv bump may also need a setup-uv bump; see the comment on
+the Dockerfile's uv `FROM`. For local Node,
+[`api/admin-ui/.nvmrc`](api/admin-ui/.nvmrc) names only the image's Node
+major, which nvm, fnm and mise read; it changes once a year, with the major.
 
 The admin panel is a Vite and React app in [`api/admin-ui/`](api/admin-ui/)
 with its own Vitest suite:
@@ -83,9 +85,9 @@ npm run typecheck           # tsc, as CI runs it
 
 The API supports **Python 3.13 and later**. `api/.python-version` pins 3.14,
 the version the image runs, and CI runs the suite on 3.13 as well
-(`Test (Python 3.13)`). To reproduce that job, prefix the commands with
-`UV_PYTHON=3.13`. Keep code valid on 3.13: ruff targets `py313` and reports
-newer syntax.
+(`Test (Python floor)`, the floor of `requires-python`). To reproduce that
+job, prefix the commands with `UV_PYTHON=3.13`. Keep code valid on 3.13: ruff
+infers its `py313` target from `requires-python` and reports newer syntax.
 
 Running the API by hand needs **all three** dev-auth switches —
 `FRAMES_UNSAFE_AUTH_ENABLED=true`, `DEV_AUTH_ENABLED=true` and

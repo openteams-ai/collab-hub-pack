@@ -19,6 +19,9 @@ on:
       - "execution/**"
       - "dev/**"
       - ".github/workflows/examples.yaml"
+      # The tool versions the jobs below install (scripts/versions.py).
+      - "scripts/versions.py"
+      - ".github/actions/tool-versions/**"
   pull_request:
     paths:
       - "examples/**"
@@ -29,6 +32,9 @@ on:
       - "execution/**"
       - "dev/**"
       - ".github/workflows/examples.yaml"
+      # The tool versions the jobs below install (scripts/versions.py).
+      - "scripts/versions.py"
+      - ".github/actions/tool-versions/**"
 
 concurrency:
   group: examples-${{ github.ref }}
@@ -51,28 +57,37 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: uv pixi
+
       - name: Install uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
-          version-file: .github/uv.toml
+          version: ${{ steps.versions.outputs.uv }}
           require-checksums: true
 
-      - name: Pixi version
-        id: pixi
-        run: echo "version=$(cat .github/pixi-version)" >> "$GITHUB_OUTPUT"
-
+      # The pixi api/Dockerfile ships, which runs every Cog in production.
       - name: Install pixi
         uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
-          pixi-version: ${{ steps.pixi.outputs.version }}
+          pixi-version: ${{ steps.versions.outputs.pixi }}
           run-install: false
 
       # Every Cog lock must still satisfy its manifest (the Python floor that
-      # keeps the eMudhra-hardened 3.12.16, #285, among the rest): `pixi
-      # install` below would otherwise re-solve a stale lock quietly.
+      # keeps the eMudhra-hardened 3.12.16, #285, among the rest) with the
+      # pixi the image ships: `pixi install` below would otherwise re-solve a
+      # stale lock quietly. Every committed manifest beside a pixi.lock, so a
+      # new Cog is checked without editing this; the lockless parser fixtures
+      # under api/tests/fixtures/cogs/ aren't Cog environments.
       - name: Cog locks match their manifests
         run: |
-          for manifest in cogs/hermes/pixi.toml dev/cogs/*/pixi.toml examples/cog-local/cogs/hello/pixi.toml; do
+          set -euo pipefail
+          locks="$(git ls-files -- '*pixi.lock')"
+          [ -n "$locks" ] || { echo "::error::no pixi.lock is tracked"; exit 1; }
+          for lock in $locks; do
+            manifest="$(dirname "$lock")/pixi.toml"
             echo "pixi lock --check --manifest-path $manifest"
             pixi lock --check --manifest-path "$manifest"
           done

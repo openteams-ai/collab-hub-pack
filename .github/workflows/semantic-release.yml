@@ -54,9 +54,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: node
+
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version-file: scripts/release/semantic-release/.node-version
+          node-version: ${{ steps.versions.outputs.node }}
 
       # Every package, transitive ones included, comes from the lockfile, so
       # an upstream release can't change what runs here between merges.

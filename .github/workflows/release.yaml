@@ -44,6 +44,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: uv
+
       - name: Read chart metadata
         id: chart
         shell: bash
@@ -76,7 +81,7 @@ jobs:
         if: steps.exists.outputs.exists == 'false'
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
-          version-file: .github/uv.toml
+          version: ${{ steps.versions.outputs.uv }}
           require-checksums: true
           # A job that can write releases and packages doesn't share a cache.
           enable-cache: false

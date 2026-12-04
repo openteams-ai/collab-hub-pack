@@ -8,6 +8,8 @@ authors = [
     { name = "OpenTeams", email = "info@openteams.com" },
 ]
 readme = "README.md"
+# Also Ruff's target: it infers this floor, so `ruff format` never rewrites
+# `except (A, B):` into syntax 3.13 cannot parse.
 requires-python = ">=3.13"
 dependencies = [
     "boto3>=1.35.0",
@@ -48,9 +50,6 @@ build-backend = "uv_build"
 Repository = "https://github.com/openteams-ai/collab-hub-pack"
 
 [tool.ruff]
-# The floor of requires-python, not the newest version: with a newer target,
-# `ruff format` rewrites `except (A, B):` into syntax 3.13 cannot parse.
-target-version = "py313"
 line-length = 120
 
 [tool.ruff.lint]

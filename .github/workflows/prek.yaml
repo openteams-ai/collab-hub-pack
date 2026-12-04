@@ -29,6 +29,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: uv
+
       # prek installs each hook's tools with uv: the first one on PATH that is
       # at least 0.7.0, which could be one that still trusts the compromised
       # eMudhra intermediates (#285), or else one it downloads itself, unpinned,
@@ -37,7 +42,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
-          version-file: .github/uv.toml
+          version: ${{ steps.versions.outputs.uv }}
           require-checksums: true
           enable-cache: false
 

@@ -35,6 +35,10 @@ on:
       - "helm/**"
       - ".github/workflows/dev-env.yaml"
       - "scripts/ci/**"
+      # The tool versions the jobs below install (scripts/versions.py).
+      - "scripts/versions.py"
+      - ".github/actions/tool-versions/**"
+      - "api/Dockerfile"
   pull_request: {}   # runs on every PR so it can be a required status check
 
 concurrency:
@@ -65,10 +69,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: uv pixi
+
       - name: Install uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
-          version-file: .github/uv.toml
+          version: ${{ steps.versions.outputs.uv }}
           require-checksums: true
           enable-cache: true
           cache-dependency-glob: api/uv.lock
@@ -270,14 +279,11 @@ jobs:
       # package's own pixi environment by the local executor. A host killed with SIGKILL runs no
       # teardown, and still leaves no worker behind: the launcher that holds the worker sees its
       # pipe to the host close, and kills the worker's process group (ADR-0002 D12).
-      - name: Pixi version
-        id: pixi
-        run: echo "version=$(cat .github/pixi-version)" >> "$GITHUB_OUTPUT"
-
+      # The pixi api/Dockerfile ships, which runs every Cog in production.
       - name: Install pixi
         uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
-          pixi-version: ${{ steps.pixi.outputs.version }}
+          pixi-version: ${{ steps.versions.outputs.pixi }}
           run-install: false
 
       - name: make op LOCATION=local runs a fake Cog as a process, and a killed host leaves no worker
@@ -323,10 +329,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: uv
+
       - name: Install uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
-          version-file: .github/uv.toml
+          version: ${{ steps.versions.outputs.uv }}
           require-checksums: true
           enable-cache: true
           cache-dependency-glob: api/uv.lock

@@ -1,0 +1,9 @@
+# What the E2E image installs: the dependencies of the collab_hub_execution
+# package it copies in, as execution/pyproject.toml declares them (keep in step).
+# requirements.txt is generated from this file, with a sha256 for every
+# package, by the command in its header; Dependabot's uv entry regenerates it.
+httpx>=0.28.0
+# httpx reads certifi's bundle: 2026.10.19 is the first without the compromised
+# eMudhra roots (#285). Keep equal to the certifi override in
+# cogs/hermes/pixi.toml (both for the same incident).
+certifi>=2026.10.19

@@ -13,19 +13,24 @@ ROOT="$(cd "$HERE/../.." && pwd)"   # repo root = docker build context
 CLUSTER="${KIND_CLUSTER:-cog-e2e}"
 CTX="kind-${CLUSTER}"
 IMAGE="collab-hub/cog-e2e:test"
+PIXI_IMAGE="collab-hub/cog-e2e-pixi:test"   # the Dockerfile's pixi stage, to lock the fake Cog
 
 echo "== ensure kind cluster '${CLUSTER}'"
 kind get clusters 2>/dev/null | grep -qx "$CLUSTER" || kind create cluster --name "$CLUSTER"
 
 echo "== build + load the E2E image (context: repo root)"
-# --pull: re-resolve the base image, so a rebuild picks up one republished under the
-# same tag (a ca-certificates fix, say) rather than a stale local layer.
+# The Dockerfile pins its base by digest, which decides the base; a republished
+# image arrives as a Dependabot digest PR. With the base pinned, --pull changes
+# nothing; it stays so the build doesn't depend on that.
 docker build --pull -t "$IMAGE" -f "$HERE/Dockerfile" "$ROOT"
 kind load docker-image "$IMAGE" --name "$CLUSTER"
 
 echo "== lock the fake Cog's environment (pixi.lock is what the cache is keyed by)"
 if [ ! -f "$HERE/cog/pixi.lock" ]; then
-  docker run --rm -v "$HERE/cog:/cog" -w /cog ghcr.io/prefix-dev/pixi:0.84.1-bookworm-slim pixi lock
+  # The Dockerfile's own pixi stage, so the image and its digest stay where Dependabot updates them. Tagged
+  # with a local name, as the E2E image is, rather than run by its ID.
+  docker build -q --target pixi -t "$PIXI_IMAGE" -f "$HERE/Dockerfile" "$ROOT" >/dev/null
+  docker run --rm -v "$HERE/cog:/cog" -w /cog "$PIXI_IMAGE" pixi lock
 fi
 
 echo "== apply the namespaces (the driver's and the workers'), RBAC, the registry, the cache, the fake Cog's files, and the driver Job"

@@ -16,9 +16,12 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
+# Third-party images, pinned in compose.images.yaml, which Dependabot keeps current.
+. "$HERE/images.sh"
+REGISTRY_IMAGE="$(image_for registry)"
 BACKING_PORT="${BACKING_PORT:-5082}"
 HUB_PORT="${HUB_PORT:-8082}"
-SUITE_IMAGE="${SUITE_IMAGE:-ghcr.io/opencontainers/distribution-spec/conformance:v1.1.0}"
+SUITE_IMAGE="${SUITE_IMAGE:-$(image_for conformance)}"
 WORK="$(mktemp -d "$ROOT/.cog-serve-e2e.XXXXXX")"
 CONTAINER="cog-conformance-backing-$$"
 HUB_PID=""
@@ -32,7 +35,7 @@ trap cleanup EXIT
 die() { printf 'FAIL %s\n' "$1" >&2; [ -f "$WORK/hub.log" ] && tail -30 "$WORK/hub.log" >&2; exit 1; }
 
 echo "== start a backing registry and the Hub in front of it (validation relaxed: test-only launcher)"
-docker run -d --name "$CONTAINER" -p "$BACKING_PORT:5000" registry:2.8.3 >/dev/null
+docker run -d --name "$CONTAINER" -p "$BACKING_PORT:5000" "$REGISTRY_IMAGE" >/dev/null
 (
   cd "$ROOT/api"
   export CONF_PORT="$HUB_PORT"

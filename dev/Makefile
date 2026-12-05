@@ -228,7 +228,7 @@ KC_CONNECTOR_ENV := \
         keycloak-admin realm-import broker-role idp-google idp-github idp-microsoft idp-list \
         token sub whoami seed-org psql \
         kind-up kind-cluster kind-image kind-redeploy kind-forward kind-logs \
-        kind-smoke kind-down test lint clean op submit run-events controller models fake-model
+        kind-smoke kind-down test lint versions clean op submit run-events controller models fake-model
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*?## "; \
@@ -268,18 +268,19 @@ TRACK_EXTRA = $(if $(filter postgres%,$(TRACK)),--extra postgres)
 # package's `serve` task, run in its own pixi environment (pixi is needed for
 # that, and only for that), on a loopback port, killed when the step ends or
 # when this host dies. Either way the Track is the SQLite one in .local/. The
-# execution package's own environment runs it; PyYAML reads the Op.
+# execution package's own environment runs it, with its op group for PyYAML,
+# which reads the Op.
 op: ## Run a fake Op and print its Track (OP=echo|needs-review|fails|slow|spender, LOCATION=local for real worker processes)
 	@if [ "$(LOCATION)" = local ] && ! command -v pixi >/dev/null; then \
 		echo "LOCATION=local runs each fake Cog in its own pixi environment: install pixi (https://pixi.sh), or run without LOCATION"; exit 1; fi
-	cd $(ROOT)/execution && LOCATION=$(LOCATION) uv run --quiet $(TRACK_EXTRA) --with pyyaml python $(CURDIR)/op.py $(OP) \
+	cd $(ROOT)/execution && LOCATION=$(LOCATION) uv run --quiet --group op $(TRACK_EXTRA) python $(CURDIR)/op.py $(OP) \
 		--backend $(BACKEND) --track $(TRACK)
 
 # A fake Op launched through the run API (POST /v1/runs on `make api`, or `make api-pg`), as any
 # client launches one: a controller (`make controller`, in another terminal) picks it up. Follows the
 # run until it ends or waits at a Gate, prints its events, and says which controller picked it up.
 submit: ## Launch a fake Op through /v1/runs for `make controller`, and follow it (OP=echo|needs-review|fails|slow)
-	cd $(ROOT)/execution && uv run --quiet --with pyyaml python $(CURDIR)/op.py $(OP) --submit --api $(API_URL)
+	cd $(ROOT)/execution && uv run --quiet --group op python $(CURDIR)/op.py $(OP) --submit --api $(API_URL)
 
 # A run's events as they land, from GET /v1/runs/{id}/events as a server-sent event stream, until
 # the run ends. Dev auth answers at levels 1 and 2; at level 3 pass a token (TOKEN=$$(make -s token)).
@@ -698,6 +699,11 @@ lint: ## Lint the Helm chart and validate the rendered manifests
 	helm template $(ROOT)/helm/collab-hub | kubeconform -strict -ignore-missing-schemas -
 	helm template $(ROOT)/helm/collab-hub -f $(ROOT)/helm/collab-hub/ci/cogs-values.yaml | kubeconform -strict -ignore-missing-schemas -
 	$(ROOT)/scripts/chart_render_tests.sh
+
+# Its own target, not part of lint: it reads no chart, and needs only uv. PyYAML
+# comes from api/uv.lock, as in CI's Version consistency job.
+versions: ## Check that the version copies kept on purpose agree (scripts/versions.py check)
+	cd $(ROOT) && uv run --project api --frozen python scripts/versions.py check
 
 clean: ## Remove local frame content and caches (leaves docker volumes alone)
 	rm -rf $(LOCAL)

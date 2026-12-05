@@ -21,13 +21,18 @@ requires = ["uv_build>=0.13.6,<0.14.0"]
 build-backend = "uv_build"
 
 [dependency-groups]
+# What dev/Makefile's `op` and `submit` targets need beyond the package: PyYAML
+# reads the Op. Not installed by default (`uv run --group op`), so the test
+# environment holds only what the package itself declares.
+op = [
+    "pyyaml>=6.0",
+]
 test = [
     "pytest>=8.3.0",
     "psycopg[binary,pool]>=3.1",
 ]
 
 [tool.ruff]
-target-version = "py311"
 line-length = 120
 
 [tool.ruff.lint]
@@ -35,6 +40,7 @@ select = [
     "E",
     "F",
     "I001",
+    "W",
 ]
 
 [tool.pytest.ini_options]

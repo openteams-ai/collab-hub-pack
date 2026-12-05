@@ -1,0 +1,53 @@
+name: Tool versions
+description: >-
+  The tool versions CI installs, read by scripts/versions.py from api/Dockerfile
+  and the packages' pyproject.toml files (docs/dependency-versions.md). Run
+  after actions/checkout.
+inputs:
+  keys:
+    description: >-
+      Space-separated outputs to read (default: all). A job with a sparse
+      checkout names only the keys whose source files it checked out.
+    required: false
+    default: ""
+outputs:
+  python:
+    description: Python X.Y.Z, from api/Dockerfile's python stage
+    value: ${{ steps.read.outputs.python }}
+  python_minor:
+    description: Python X.Y, from api/Dockerfile's python stage
+    value: ${{ steps.read.outputs.python_minor }}
+  uv:
+    description: uv version, from api/Dockerfile's uv stage
+    value: ${{ steps.read.outputs.uv }}
+  node:
+    description: Node version, from api/Dockerfile's node stage
+    value: ${{ steps.read.outputs.node }}
+  pixi:
+    description: pixi version as vX.Y.Z (setup-pixi's form), from api/Dockerfile's pixi stage
+    value: ${{ steps.read.outputs.pixi }}
+  pixi_bare:
+    description: pixi version as X.Y.Z, from api/Dockerfile's pixi stage
+    value: ${{ steps.read.outputs.pixi_bare }}
+  api_python_floor:
+    description: X.Y floor of api/pyproject.toml's requires-python
+    value: ${{ steps.read.outputs.api_python_floor }}
+  cli_python_matrix:
+    description: JSON list of cli/'s floor Python and the image's Python minor
+    value: ${{ steps.read.outputs.cli_python_matrix }}
+  worker_python_matrix:
+    description: JSON list of worker/'s floor Python and the image's Python minor
+    value: ${{ steps.read.outputs.worker_python_matrix }}
+runs:
+  using: composite
+  steps:
+    - id: read
+      shell: bash
+      env:
+        # Hosted Windows images have no python3 on PATH.
+        PY: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
+        KEYS: ${{ inputs.keys }}
+      # The script is found from this action's own directory, so a job's
+      # working-directory or checkout path doesn't matter. KEYS is
+      # deliberately unquoted: it is a space-separated list.
+      run: '"$PY" "$GITHUB_ACTION_PATH/../../../scripts/versions.py" github-output $KEYS >> "$GITHUB_OUTPUT"'

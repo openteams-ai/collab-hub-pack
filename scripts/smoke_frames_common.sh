@@ -1,5 +1,17 @@
 #!/usr/bin/env bash
 
+_smoke_common_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "${_smoke_common_dir}/service_image.sh"
+
+# compose_image SERVICE: the image dev/compose.yaml runs for SERVICE (tag and
+# digest), so a smoke test runs exactly what the dev stack runs, and
+# Dependabot's compose PRs move both. Use it as a default that an override
+# skips: VAR="${VAR:-$(compose_image SERVICE)}", whose failure stops a set -e
+# script, unlike a substitution inside a command's arguments.
+compose_image() {
+    service_image "${_smoke_common_dir}/../dev/compose.yaml" "$1"
+}
+
 resolve_python() {
     local candidate="${1:-}"
     if [ -n "${candidate}" ] && [ -x "${candidate}" ]; then

@@ -30,9 +30,13 @@ one, and only matters once you reach level 3.
 | [pixi](https://pixi.sh) | `make controller` (unless `ENVIRONMENT=host`) and `make op LOCATION=local` only | `pixi --version` |
 
 You do **not** need a local Python: `uv` provisions the interpreter pinned in
-`api/.python-version` (3.14, the one the image runs) on first run. The API
+`api/.python-version` (the minor the image runs) on first run. The API
 supports Python 3.13 and later; prefix any target with `UV_PYTHON=3.13` to run
 it on 3.13, the version CI also tests.
+
+The tools in the table are yours to install and update; CI pins its own.
+[`docs/dependency-versions.md`](../docs/dependency-versions.md) says where
+every version CI and the image use lives, and how each is updated.
 
 One thing is not a tool. Connecting the Collab desktop client needs three
 hostnames pointed at your own machine, once per machine:
@@ -1421,6 +1425,7 @@ make psql     # inspect the database directly
 ```sh
 make test     # the API test suite (pytest, with coverage)
 make lint     # helm lint + kubeconform on the rendered manifests
+make versions # the dependency version copies agree (scripts/versions.py check)
 ```
 
 ---

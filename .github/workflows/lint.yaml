@@ -10,14 +10,33 @@ on:
       - "helm/**"
       - ".github/workflows/lint.yaml"
       - "scripts/ci/**"
+      # The render tests' PyYAML comes from the API's lockfile.
+      - "api/.python-version"
+      - "api/pyproject.toml"
+      - "api/uv.lock"
+      # The tool versions the jobs below install (scripts/versions.py).
+      - "scripts/versions.py"
+      - ".github/actions/tool-versions/**"
+      - "api/Dockerfile"
   pull_request: {}   # runs on every PR so it can be a required status check
   merge_group: {}    # and on each merge-queue group; a required check that never reports there blocks the queue
+
+# uv uses only uv-managed CPython builds here, never the runner's system
+# Python: a system 3.14 (ubuntu-26.04 ships 3.14.4) would satisfy a 3.14
+# request without CPython's ssl eMudhra denylist (#285).
+env:
+  UV_PYTHON_PREFERENCE: only-managed
 
 jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: uv
 
       - name: Install Helm
         # Pinned version and sha256, in the one script every workflow shares;
@@ -126,12 +145,18 @@ jobs:
       - name: Validate rendered manifests (run controller as a Deployment of its own, workers in pods)
         run: helm template helm/collab-hub -f scripts/testdata/chart/run-controller-remote.yaml | kubeconform -strict -ignore-missing-schemas -
 
-      - name: Install PyYAML for the render assertions
-        run: python3 -m pip install --quiet pyyaml
+      - name: Install uv
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: ${{ steps.versions.outputs.uv }}
+          require-checksums: true
 
       - name: Chart render tests
         # Positive renders with assertions on the output, plus every refused
         # configuration in scripts/testdata/chart/cogs-negative-cases.yaml —
         # the fixture api/tests/test_config_cogs.py also reads, so the schema,
-        # the validations template and config.py cannot drift unnoticed.
+        # the validations template and config.py cannot drift unnoticed. The
+        # assertions need PyYAML: the API's, as api/uv.lock pins it.
+        env:
+          PYTHON: uv run --project api --frozen python
         run: scripts/chart_render_tests.sh

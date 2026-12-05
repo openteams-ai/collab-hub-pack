@@ -5,7 +5,8 @@ name: Test execution E2E (kind)
 # run a gated multi-step Op, asserting the Track. This is a separate job from
 # `Test execution` (the unit + Postgres suite) and runs concurrently with it.
 #
-# Uses kind with a pinned version, waits for cluster readiness, and collects
+# Uses kind and kubectl at pinned, checksum-verified versions
+# (scripts/ci/install_{kind,kubectl}.sh), waits for cluster readiness, and collects
 # cluster diagnostics on failure. Path-gated because a kind run is
 # heavier than the unit job, so it only runs when the execution code or the E2E
 # harness changes.
@@ -16,12 +17,16 @@ on:
       - "execution/**"
       - "scripts/cog-execution-e2e/**"
       - ".github/workflows/test-execution-e2e.yaml"
+      - "scripts/ci/install_kind.sh"
+      - "scripts/ci/install_kubectl.sh"
   push:
     branches: [main]
     paths:
       - "execution/**"
       - "scripts/cog-execution-e2e/**"
       - ".github/workflows/test-execution-e2e.yaml"
+      - "scripts/ci/install_kind.sh"
+      - "scripts/ci/install_kubectl.sh"
 
 jobs:
   cog-execution-e2e-kind:
@@ -30,16 +35,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install kind and kubectl
-        run: |
-          set -euo pipefail
-          curl -fsSL -o /tmp/kind https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-amd64
-          sudo install -m 0755 /tmp/kind /usr/local/bin/kind
-          KUBECTL_VERSION="$(curl -fsSL https://dl.k8s.io/release/stable.txt)"
-          curl -fsSL -o /tmp/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
-          sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
-          kind version
-          kubectl version --client=true
+      # Pinned versions and sha256s, each in its own script; the why, and
+      # where the hash comes from on upgrade, are in there.
+      - name: Install kind
+        run: scripts/ci/install_kind.sh
+
+      - name: Install kubectl
+        run: scripts/ci/install_kubectl.sh
 
       - name: Bootstrap local kind cluster
         run: kind create cluster --name cog-e2e --wait 120s

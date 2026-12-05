@@ -14,7 +14,7 @@
 # /etc/ssl/certs even when SSL_CERT_FILE is set, as run.sh sets it. oras
 # 1.3.6's release binary is built with go1.26.9, before Go's own crypto/x509
 # fix (1.26.10), so it does not carry that fix itself.
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG ORAS_VERSION=1.3.6
 ARG ORAS_SHA256_AMD64=66fb0ad7206f3f6fa77ed5b552049d364ccf4b50b1684554f731f76302b52ca0
 ARG ORAS_SHA256_ARM64=b84269e78dfc2d5329a4aab373da3200de95e6c138338cf6c66c10c0a3f248c1

@@ -855,9 +855,9 @@ class SharePointSearchRequest(BaseModel):
     sort: Literal["relevance", "modified"] = "relevance"
     # Opaque continuation from a prior response's ``next_page_token``. A relevance
     # token wraps Graph's ``from`` offset; a modified token wraps an offset into
-    # the Hub-sorted result set and also binds ``time_zone``. Either carries a
-    # fingerprint of (query, window, sort, limit); reusing it after changing any
-    # of those is a stale cursor and rejected with 422.
+    # the Hub-sorted result set and, when a date window is set, also binds
+    # ``time_zone``. Either carries a fingerprint of (query, window, sort, limit);
+    # reusing it after changing any of those is a stale cursor and rejected with 422.
     page_token: str = Field(default="", max_length=256)
 
     @model_validator(mode="after")
@@ -914,10 +914,10 @@ class SharePointSearchResponse(UntrustedConnectorResponse):
     # filtering. Modified order: the exact count after that filtering and
     # de-duplication, or Graph's estimate when ``incomplete_results`` is set.
     total: int = 0
-    # Modified order only: Graph reported more matches than the one bounded
-    # response the Hub sorts (500), so ``hits`` are the newest of the matches
-    # received and may miss newer files. Narrowing the query or date window gives
-    # a complete newest-first list.
+    # Modified order only: Graph reported more matches than one bounded response
+    # holds (500), so ``hits`` are the newest of the matches received from its
+    # relevance and newest-first responses together, and may miss newer files.
+    # Narrowing the query or date window gives a complete newest-first list.
     incomplete_results: bool = False
 
 

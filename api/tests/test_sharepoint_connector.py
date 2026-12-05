@@ -633,9 +633,9 @@ async def test_sharepoint_modified_sort_keeps_new_matches_and_pages_global_order
             sent = json.loads(request.content)["requests"][0]
             requests.append(sent)
             # Models the observed Graph failure, which the Hub avoids by never
-            # sending sortProperties (asserted below): the sorted path drops new
-            # matches, in the worst case all of them. Reintroducing the sort would
-            # also make the first page miss 02NEW.
+            # relying on sortProperties for a complete set (asserted below): the
+            # sorted path drops new matches, in the worst case all of them.
+            # Using the sort here would also make the first page miss 02NEW.
             if "sortProperties" in sent:
                 hits = [old]
             else:
@@ -812,6 +812,110 @@ async def test_sharepoint_modified_sort_falls_back_when_newest_first_search_fail
     assert response.json()["incomplete_results"] is True
     assert response.json()["total"] == 2345
     assert "sharepoint_newest_first_search_skipped" in _connector_log_events(caplog)
+
+
+async def test_sharepoint_modified_sort_later_pages_stay_on_the_list_their_first_page_cut(tmp_path, monkeypatch):
+    # A page token is an offset, so it is only meaningful in the list it was cut
+    # from. Falling back to the shorter relevance-only list on page 2 of a merged
+    # list would land past its end: an empty page and an empty token that reads
+    # as the end of the results.
+    relevance = [
+        _hit(_resource("01A", "A.txt", modified="2026-11-13T09:00:00Z")),
+        _hit(_resource("02B", "B.txt", modified="2026-11-13T15:00:00Z")),
+    ]
+    newest_first = [
+        _hit(_resource("03C", "C.txt", modified="2026-11-13T16:00:00Z")),
+        _hit(_resource("04D", "D.txt", modified="2026-11-13T14:00:00Z")),
+    ]
+    newest_first_outcomes: list[str] = []
+    sorted_requests: list[int] = []
+
+    def handler(request: httpx.Request) -> Response:
+        if request.url.path.endswith("/search/query"):
+            if "sortProperties" in json.loads(request.content)["requests"][0]:
+                sorted_requests.append(1)
+                if newest_first_outcomes.pop(0) == "throttled":
+                    return Response(429, json={"error": {"message": "Too many requests"}}, headers={"Retry-After": "7"})
+                return Response(200, json=_search_response(newest_first, more=True))
+            return Response(200, json=_search_response(relevance, total=2345, more=True))
+        return _ok_handler(request)
+
+    _install_mock_client(monkeypatch, handler)
+    app = make_app(_config(tmp_path))
+    search = "/v1/connectors/sharepoint/search"
+    async with _client(app) as client:
+        # Merged list: a failure on a later page is surfaced for a retry.
+        body = {"query": "plan", "sort": "modified", "limit": 2}
+        newest_first_outcomes[:] = ["ok", "throttled", "ok"]
+        first = await client.post(search, headers=_auth_header(), json=body)
+        assert [hit["id"] for hit in first.json()["hits"]] == ["03C", "02B"]
+        token = first.json()["next_page_token"]
+        throttled = await client.post(search, headers=_auth_header(), json={**body, "page_token": token})
+        assert throttled.status_code == 429
+        assert throttled.headers["Retry-After"] == "7"
+        retried = await client.post(search, headers=_auth_header(), json={**body, "page_token": token})
+        assert retried.status_code == 200
+        assert [hit["id"] for hit in retried.json()["hits"]] == ["04D", "01A"]
+        assert retried.json()["next_page_token"] == ""
+
+        # Unmerged list (the first page fell back): later pages never merge.
+        body = {"query": "plan", "sort": "modified", "limit": 1}
+        newest_first_outcomes[:] = ["throttled"]
+        sorted_requests.clear()
+        first = await client.post(search, headers=_auth_header(), json=body)
+        assert first.status_code == 200
+        assert [hit["id"] for hit in first.json()["hits"]] == ["02B"]
+        second = await client.post(
+            search, headers=_auth_header(), json={**body, "page_token": first.json()["next_page_token"]}
+        )
+    assert second.status_code == 200
+    assert [hit["id"] for hit in second.json()["hits"]] == ["01A"]
+    assert second.json()["next_page_token"] == ""
+    assert second.json()["incomplete_results"] is True
+    assert sorted_requests == [1]  # only the first page's failed attempt
+
+
+async def test_sharepoint_modified_sort_merged_list_merges_again_after_graph_reports_complete(tmp_path, monkeypatch):
+    # Files deleted or re-indexed between pages can drop Graph below one
+    # response's worth of matches. A merged first page must still be continued
+    # in the merged list, or page 2's offset lands past the end of the shorter
+    # relevance-only list and the paging silently stops.
+    relevance = [
+        _hit(_resource("01A", "A.txt", modified="2026-11-13T09:00:00Z")),
+        _hit(_resource("02B", "B.txt", modified="2026-11-13T15:00:00Z")),
+    ]
+    newest_first = [
+        _hit(_resource("03C", "C.txt", modified="2026-11-13T16:00:00Z")),
+        _hit(_resource("04D", "D.txt", modified="2026-11-13T14:00:00Z")),
+    ]
+    relevance_more = [True, False]
+
+    def handler(request: httpx.Request) -> Response:
+        if request.url.path.endswith("/search/query"):
+            if "sortProperties" in json.loads(request.content)["requests"][0]:
+                return Response(200, json=_search_response(newest_first, more=True))
+            return Response(200, json=_search_response(relevance, total=2345, more=relevance_more.pop(0)))
+        return _ok_handler(request)
+
+    _install_mock_client(monkeypatch, handler)
+    app = make_app(_config(tmp_path))
+    body = {"query": "plan", "sort": "modified", "limit": 2}
+    async with _client(app) as client:
+        first = await client.post("/v1/connectors/sharepoint/search", headers=_auth_header(), json=body)
+        assert [hit["id"] for hit in first.json()["hits"]] == ["03C", "02B"]
+        assert first.json()["incomplete_results"] is True
+        second = await client.post(
+            "/v1/connectors/sharepoint/search",
+            headers=_auth_header(),
+            json={**body, "page_token": first.json()["next_page_token"]},
+        )
+    assert second.status_code == 200
+    assert [hit["id"] for hit in second.json()["hits"]] == ["04D", "01A"]
+    assert second.json()["next_page_token"] == ""
+    # Graph now reports the set complete, so the merged list is counted exactly.
+    assert second.json()["incomplete_results"] is False
+    assert second.json()["total"] == 4
+    assert relevance_more == []
 
 
 async def test_sharepoint_modified_sort_binds_time_zone_only_with_a_date_window(tmp_path, monkeypatch):

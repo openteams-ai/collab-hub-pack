@@ -31,7 +31,8 @@ logger = logging.getLogger("frames_server.connectors")
 _MAX_SEARCH_OFFSET = 10_000
 # One Graph response bounds chronological sorting without sorting only a
 # relevance page or issuing an unbounded crawl. When Graph holds more matches,
-# the newest of those received are returned and flagged incomplete.
+# its newest-first response of the same size is merged in, and the newest of
+# those received are returned and flagged incomplete.
 _MAX_MODIFIED_RESULTS = 500
 # Read bound on extraction work, independent of the byte cap: a 25 MB PDF can
 # still be thousands of near-empty pages.
@@ -238,7 +239,8 @@ class SharePointClient:
         if modified:
             ordering = f"modified:bounded-v1:{time_zone}" if windowed else "modified:bounded-v1"
         fingerprint = _fingerprint(query, lower, upper, ordering, limit)
-        offset = _decode_page_token(page_token, fingerprint)
+        continuing = bool(page_token.strip())
+        offset, was_merged = _decode_page_token(page_token, fingerprint)
         zone = _time_zone(time_zone)
         kql = _kql(query, lower, upper)
         payload = await self._request(
@@ -258,8 +260,18 @@ class SharePointClient:
         # count of distinct matches (it includes repeated rows and has varied
         # with the requested page size), so it cannot overrule a complete set.
         incomplete = modified and bool(container.get("moreResultsAvailable"))
-        if incomplete:
-            raw_hits = raw_hits + await self._newest_raw_hits(kql)
+        # A continuation must cut the same list its first page was cut from, or
+        # its offset lands in a different list and can end the paging early. So
+        # a merged list merges again, even if Graph now calls the relevance set
+        # complete, failing the page (to be retried) if it cannot; an unmerged
+        # one is never merged. Only a first page may fall back to the relevance
+        # set alone.
+        merged = False
+        if was_merged or (incomplete and not continuing):
+            newest = await self._newest_raw_hits(kql, fall_back=not continuing)
+            if newest is not None:
+                raw_hits = raw_hits + newest
+                merged = True
         hits: list[SharePointSearchHit] = []
         for raw in raw_hits:
             hit = self._search_hit(raw, lower=lower, upper=upper, zone=zone)
@@ -282,7 +294,7 @@ class SharePointClient:
                 unique.setdefault((hit.drive_id, hit.id), hit)
             hits = list(unique.values())
             next_offset = offset + limit
-            next_token = _encode_page_token(next_offset, fingerprint) if next_offset < len(hits) else ""
+            next_token = _encode_page_token(next_offset, fingerprint, merged=merged) if next_offset < len(hits) else ""
             # A complete set is counted exactly, after filtering and de-duplication.
             # An incomplete one can only be estimated, never below what was counted.
             count = max(total, len(hits)) if incomplete else len(hits)
@@ -292,16 +304,20 @@ class SharePointClient:
         next_token = _encode_page_token(next_offset, fingerprint) if more else ""
         return hits, next_token, total, False
 
-    async def _newest_raw_hits(self, kql: str) -> list:
+    async def _newest_raw_hits(self, kql: str, *, fall_back: bool) -> list | None:
         """Graph's own newest-first response, for an incomplete modified-order set.
 
         A relevance set capped at 500 is not the newest 500, so recently changed
         files can fall outside it. Graph's explicit sort returns mostly the
         newest files but can omit recently indexed ones, which is why it is
-        never used alone. Merging both is never worse than either source. This
-        call only adds to a result already flagged incomplete, so a failure
-        falls back to the relevance set rather than failing a search that
-        would otherwise succeed.
+        never used alone. Merging both is never worse than either source.
+
+        With ``fall_back`` (a first page), a failure returns ``None`` and the
+        page uses the relevance set alone: the result is already flagged
+        incomplete, so this does not fail a search that would otherwise
+        succeed. Without it (a later page of a merged list), the failure is
+        raised so the caller retries that page instead of paging into a
+        different list.
         """
         try:
             payload = await self._request(
@@ -311,12 +327,14 @@ class SharePointClient:
                 operation="newest-first search",
             )
         except SharePointUpstreamError as exc:
+            if not fall_back:
+                raise
             logger.warning(
                 "sharepoint_newest_first_search_skipped status=%s error_type=%s",
                 exc.status_code,
                 exc.error_type or "-",
             )
-            return []
+            return None
         return _raw_hits(_hits_container(payload))
 
     async def read_item(self, *, drive_id: str, item_id: str, max_chars: int) -> SharePointReadResponse:
@@ -607,15 +625,23 @@ def _fingerprint(query: str, lower: date | None, upper: date | None, sort: str, 
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
 
 
-def _encode_page_token(offset: int, fingerprint: str) -> str:
-    raw = json.dumps({"from": offset, "fp": fingerprint}, separators=(",", ":")).encode("ascii")
+def _encode_page_token(offset: int, fingerprint: str, *, merged: bool = False) -> str:
+    """``merged`` records that a modified-order list included Graph's
+    newest-first response, so later pages cut the same list (see ``search``).
+    It is a property of the result, not of the search, so it stays out of the
+    fingerprint; a token without it reads as not merged."""
+    payload: dict = {"from": offset, "fp": fingerprint}
+    if merged:
+        payload["m"] = 1
+    raw = json.dumps(payload, separators=(",", ":")).encode("ascii")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
-def _decode_page_token(token: str, fingerprint: str) -> int:
+def _decode_page_token(token: str, fingerprint: str) -> tuple[int, bool]:
+    """Return ``(offset, merged)``; an empty token is ``(0, False)``."""
     value = token.strip()
     if not value:
-        return 0
+        return 0, False
     try:
         padded = value + ("=" * (-len(value) % 4))
         payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
@@ -629,7 +655,7 @@ def _decode_page_token(token: str, fingerprint: str) -> int:
             "page_token belongs to a different search; repeat the original query, dates, time zone, sort and limit, "
             "or omit page_token to start over"
         )
-    return offset
+    return offset, payload.get("m") == 1
 
 
 def _hits_container(payload: dict) -> dict:

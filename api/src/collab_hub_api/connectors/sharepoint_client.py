@@ -240,10 +240,10 @@ class SharePointClient:
             ordering = f"modified:bounded-v1:{time_zone}" if windowed else "modified:bounded-v1"
         fingerprint = _fingerprint(query, lower, upper, ordering, limit)
         continuing = bool(page_token.strip())
-        offset, was_merged = _decode_page_token(page_token, fingerprint)
+        offset, was_merged = _decode_page_token(page_token, fingerprint, binds_time_zone=modified and windowed)
         zone = _time_zone(time_zone)
         kql = _kql(query, lower, upper)
-        payload = await self._request(
+        search = self._request(
             "POST",
             "/search/query",
             json=_search_body(
@@ -253,6 +253,27 @@ class SharePointClient:
             ),
             operation="search",
         )
+        # A continuation must cut the same list its first page was cut from, or
+        # its offset lands in a different list and can end the paging early. So
+        # a merged list merges again, even if Graph now calls the relevance set
+        # complete, failing the page (to be retried) if it cannot; an unmerged
+        # one is never merged. Only a first page may fall back to the relevance
+        # set alone. The merged flag means nothing in relevance order, where a
+        # token carrying it can only have been hand-edited.
+        newest: list | None = None
+        if modified and was_merged:
+            # Both searches are known to be needed, so they run concurrently.
+            # Each runs to completion; the relevance failure is raised first.
+            search_result, newest_result = await asyncio.gather(
+                search, self._newest_raw_hits(kql, fall_back=False), return_exceptions=True
+            )
+            if isinstance(search_result, BaseException):
+                raise search_result
+            if isinstance(newest_result, BaseException):
+                raise newest_result
+            payload, newest = search_result, newest_result
+        else:
+            payload = await search
         container = _hits_container(payload)
         raw_hits = _raw_hits(container)
         total = _non_negative_int(container.get("total"))
@@ -260,21 +281,16 @@ class SharePointClient:
         # count of distinct matches (it includes repeated rows and has varied
         # with the requested page size), so it cannot overrule a complete set.
         incomplete = modified and bool(container.get("moreResultsAvailable"))
-        # A continuation must cut the same list its first page was cut from, or
-        # its offset lands in a different list and can end the paging early. So
-        # a merged list merges again, even if Graph now calls the relevance set
-        # complete, failing the page (to be retried) if it cannot; an unmerged
-        # one is never merged. Only a first page may fall back to the relevance
-        # set alone.
-        merged = False
-        if was_merged or (incomplete and not continuing):
-            newest = await self._newest_raw_hits(kql, fall_back=not continuing)
-            if newest is not None:
-                raw_hits = raw_hits + newest
-                merged = True
+        if incomplete and not continuing:
+            newest = await self._newest_raw_hits(kql, fall_back=True)
+        merged = newest is not None
+        if newest:
+            raw_hits = raw_hits + newest
         hits: list[SharePointSearchHit] = []
         for raw in raw_hits:
-            hit = self._search_hit(raw, lower=lower, upper=upper, zone=zone)
+            # Modified order checks the window only after de-duplication, below,
+            # so an item's newest metadata decides, not a stale copy's.
+            hit = self._search_hit(raw, lower=None if modified else lower, upper=None if modified else upper, zone=zone)
             if hit is not None:
                 hits.append(hit)
         if modified:
@@ -292,7 +308,7 @@ class SharePointClient:
             unique: dict[tuple[str, str], SharePointSearchHit] = {}
             for hit in hits:
                 unique.setdefault((hit.drive_id, hit.id), hit)
-            hits = list(unique.values())
+            hits = [hit for hit in unique.values() if _in_window(hit.last_modified, lower, upper, zone)]
             next_offset = offset + limit
             next_token = _encode_page_token(next_offset, fingerprint, merged=merged) if next_offset < len(hits) else ""
             # A complete set is counted exactly, after filtering and de-duplication.
@@ -329,9 +345,18 @@ class SharePointClient:
         except SharePointUpstreamError as exc:
             if not fall_back:
                 raise
-            logger.warning(
-                "sharepoint_newest_first_search_skipped status=%s error_type=%s",
-                exc.status_code,
+            # A 4xx other than throttling or a timeout is unlikely to pass on
+            # its own (a tenant rejecting ``sortProperties``, say), which would
+            # quietly disable the merge for every broad search. Failing those
+            # searches instead would not help the caller, so it is logged as
+            # an error for operators rather than as a passing skip.
+            status_code = exc.status_code
+            rejected = status_code is not None and 400 <= status_code < 500 and status_code not in (408, 429)
+            logger.log(
+                logging.ERROR if rejected else logging.WARNING,
+                "%s status=%s error_type=%s",
+                "sharepoint_newest_first_search_rejected" if rejected else "sharepoint_newest_first_search_skipped",
+                status_code,
                 exc.error_type or "-",
             )
             return None
@@ -369,16 +394,8 @@ class SharePointClient:
         if personal and not self.include_personal_onedrive:
             return None
         item = _item_metadata(resource)
-        if lower is not None or upper is not None:
-            # A hit with no usable modified time cannot be placed in the window,
-            # so it is dropped rather than trusted to Graph's own filtering.
-            if item.last_modified is None:
-                return None
-            modified_day = item.last_modified.astimezone(zone).date()
-            if lower is not None and modified_day < lower:
-                return None
-            if upper is not None and modified_day > upper:
-                return None
+        if not _in_window(item.last_modified, lower, upper, zone):
+            return None
         summary = sanitize_connector_text(_strip_search_markup(_string(raw.get("summary"))))
         return SharePointSearchHit(**item.model_dump(), summary=summary)
 
@@ -637,8 +654,12 @@ def _encode_page_token(offset: int, fingerprint: str, *, merged: bool = False) -
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
-def _decode_page_token(token: str, fingerprint: str) -> tuple[int, bool]:
-    """Return ``(offset, merged)``; an empty token is ``(0, False)``."""
+def _decode_page_token(token: str, fingerprint: str, *, binds_time_zone: bool) -> tuple[int, bool]:
+    """Return ``(offset, merged)``; an empty token is ``(0, False)``.
+
+    ``binds_time_zone`` says whether this search's fingerprint includes the
+    zone, so a stale-token refusal names it only when it can be the cause.
+    """
     value = token.strip()
     if not value:
         return 0, False
@@ -651,9 +672,9 @@ def _decode_page_token(token: str, fingerprint: str) -> tuple[int, bool]:
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0 or offset > _MAX_SEARCH_OFFSET:
         raise SharePointSearchError("page_token is not a SharePoint continuation token")
     if payload.get("fp") != fingerprint:
+        fields = "query, dates, time zone, sort and limit" if binds_time_zone else "query, dates, sort and limit"
         raise SharePointSearchError(
-            "page_token belongs to a different search; repeat the original query, dates, time zone, sort and limit, "
-            "or omit page_token to start over"
+            f"page_token belongs to a different search; repeat the original {fields}, or omit page_token to start over"
         )
     return offset, payload.get("m") == 1
 
@@ -665,6 +686,17 @@ def _hits_container(payload: dict) -> dict:
         if isinstance(containers, list) and containers and isinstance(containers[0], dict):
             return containers[0]
     return {}
+
+
+def _in_window(last_modified: datetime | None, lower: date | None, upper: date | None, zone: ZoneInfo) -> bool:
+    if lower is None and upper is None:
+        return True
+    # A hit with no usable modified time cannot be placed in the window, so it
+    # is dropped rather than trusted to Graph's own filtering.
+    if last_modified is None:
+        return False
+    modified_day = last_modified.astimezone(zone).date()
+    return (lower is None or modified_day >= lower) and (upper is None or modified_day <= upper)
 
 
 def _raw_hits(container: dict) -> list:

@@ -767,8 +767,10 @@ async def test_sharepoint_modified_sort_incomplete_set_merges_graph_newest_first
     assert [hit["id"] for hit in second.json()["hits"]] == ["03SHARED", "01OLD"]
     assert second.json()["hits"][0]["last_modified"].startswith("2026-11-13T14:00:00")
     assert second.json()["next_page_token"] == ""
-    # Each page: one relevance search, then one newest-first search, same KQL.
-    assert ["sortProperties" in request for request in requests] == [False, True, False, True]
+    # Each page: one relevance and one newest-first search, same KQL. Page 1
+    # sends them in turn; page 2 sends them concurrently, in either order.
+    assert ["sortProperties" in request for request in requests[:2]] == [False, True]
+    assert sorted("sortProperties" in request for request in requests[2:]) == [False, True]
     for request in requests:
         assert request["query"]["queryString"] == "LastModifiedTime>=2026-11-13 AND LastModifiedTime<=2026-11-13"
         assert request["from"] == 0
@@ -776,12 +778,22 @@ async def test_sharepoint_modified_sort_incomplete_set_merges_graph_newest_first
     assert requests[1]["sortProperties"] == [{"name": "lastModifiedDateTime", "isDescending": True}]
 
 
-@pytest.mark.parametrize("failure", ["throttled", "server_error", "transport"])
+@pytest.mark.parametrize(
+    "failure,event,level",
+    [
+        ("throttled", "sharepoint_newest_first_search_skipped", "WARNING"),
+        ("server_error", "sharepoint_newest_first_search_skipped", "WARNING"),
+        ("transport", "sharepoint_newest_first_search_skipped", "WARNING"),
+        ("rejected", "sharepoint_newest_first_search_rejected", "ERROR"),
+    ],
+)
 async def test_sharepoint_modified_sort_falls_back_when_newest_first_search_fails(
-    tmp_path, monkeypatch, caplog, failure
+    tmp_path, monkeypatch, caplog, failure, event, level
 ):
     # The newest-first search only improves a result already flagged incomplete,
     # so its failure must not fail a broad digest that the relevance set answers.
+    # A rejection that will not pass on its own (a tenant refusing the sort) is
+    # logged as an error, so operators see the merge is disabled.
     relevance = [
         _hit(_resource("01OLDER", "Older.txt", modified="2026-11-13T09:00:00Z")),
         _hit(_resource("02NEWER", "Newer.txt", modified="2026-11-13T15:00:00Z")),
@@ -794,6 +806,8 @@ async def test_sharepoint_modified_sort_falls_back_when_newest_first_search_fail
                     return Response(429, json={"error": {"message": "Too many requests"}}, headers={"Retry-After": "7"})
                 if failure == "server_error":
                     return _graph_error(503, "Service unavailable")
+                if failure == "rejected":
+                    return _graph_error(400, "Sort is not supported")
                 raise httpx.ReadTimeout("timed out", request=request)
             return Response(200, json=_search_response(relevance, total=2345, more=True))
         return _ok_handler(request)
@@ -811,7 +825,9 @@ async def test_sharepoint_modified_sort_falls_back_when_newest_first_search_fail
     assert [hit["id"] for hit in response.json()["hits"]] == ["02NEWER", "01OLDER"]
     assert response.json()["incomplete_results"] is True
     assert response.json()["total"] == 2345
-    assert "sharepoint_newest_first_search_skipped" in _connector_log_events(caplog)
+    assert event in _connector_log_events(caplog)
+    [record] = [record for record in caplog.records if record.getMessage().startswith(event)]
+    assert record.levelname == level
 
 
 async def test_sharepoint_modified_sort_later_pages_stay_on_the_list_their_first_page_cut(tmp_path, monkeypatch):
@@ -918,6 +934,108 @@ async def test_sharepoint_modified_sort_merged_list_merges_again_after_graph_rep
     assert relevance_more == []
 
 
+async def test_sharepoint_modified_sort_later_merged_pages_search_concurrently(tmp_path, monkeypatch):
+    # On a later page of a merged list both searches are known to be needed, so
+    # neither waits for the other. Each request here holds its response until
+    # the other has arrived, which only completes if they are in flight together.
+    relevance = [
+        _hit(_resource("01A", "A.txt", modified="2026-11-13T09:00:00Z")),
+        _hit(_resource("02B", "B.txt", modified="2026-11-13T15:00:00Z")),
+    ]
+    newest_first = [
+        _hit(_resource("03C", "C.txt", modified="2026-11-13T16:00:00Z")),
+        _hit(_resource("04D", "D.txt", modified="2026-11-13T14:00:00Z")),
+    ]
+    arrived = {"relevance": asyncio.Event(), "newest": asyncio.Event()}
+    rendezvous = {"on": False}
+
+    async def handler(request: httpx.Request) -> Response:
+        if request.url.path.endswith("/search/query"):
+            newest = "sortProperties" in json.loads(request.content)["requests"][0]
+            if rendezvous["on"]:
+                arrived["newest" if newest else "relevance"].set()
+                await asyncio.wait_for(arrived["relevance" if newest else "newest"].wait(), timeout=5)
+            if newest:
+                return Response(200, json=_search_response(newest_first, more=True))
+            return Response(200, json=_search_response(relevance, total=2345, more=True))
+        return _ok_handler(request)
+
+    _install_mock_client(monkeypatch, handler)
+    app = make_app(_config(tmp_path))
+    body = {"query": "plan", "sort": "modified", "limit": 2}
+    async with _client(app) as client:
+        first = await client.post("/v1/connectors/sharepoint/search", headers=_auth_header(), json=body)
+        assert [hit["id"] for hit in first.json()["hits"]] == ["03C", "02B"]
+        rendezvous["on"] = True
+        second = await client.post(
+            "/v1/connectors/sharepoint/search",
+            headers=_auth_header(),
+            json={**body, "page_token": first.json()["next_page_token"]},
+        )
+    assert second.status_code == 200
+    assert [hit["id"] for hit in second.json()["hits"]] == ["04D", "01A"]
+
+
+async def test_sharepoint_modified_sort_checks_the_window_against_newest_metadata(tmp_path, monkeypatch):
+    # The relevance set can hold a stale copy of a file whose newest-first copy
+    # shows it changed again after the window. The newest metadata decides, so
+    # the stale copy cannot keep the file in the window.
+    relevance = [
+        _hit(_resource("01KEEP", "Keep.txt", modified="2026-11-13T12:00:00Z")),
+        _hit(_resource("02MOVED", "Moved.txt", modified="2026-11-13T10:00:00Z")),
+    ]
+    newest_first = [
+        _hit(_resource("02MOVED", "Moved.txt", modified="2026-11-14T09:00:00Z")),
+        _hit(_resource("01KEEP", "Keep.txt", modified="2026-11-13T12:00:00Z")),
+    ]
+
+    def handler(request: httpx.Request) -> Response:
+        if request.url.path.endswith("/search/query"):
+            if "sortProperties" in json.loads(request.content)["requests"][0]:
+                return Response(200, json=_search_response(newest_first, more=True))
+            return Response(200, json=_search_response(relevance, total=2345, more=True))
+        return _ok_handler(request)
+
+    _install_mock_client(monkeypatch, handler)
+    app = make_app(_config(tmp_path))
+    async with _client(app) as client:
+        response = await client.post(
+            "/v1/connectors/sharepoint/search",
+            headers=_auth_header(),
+            json={"since_date": "2026-11-13", "until_date": "2026-11-13", "time_zone": "UTC", "sort": "modified"},
+        )
+    assert response.status_code == 200
+    assert [hit["id"] for hit in response.json()["hits"]] == ["01KEEP"]
+
+
+async def test_sharepoint_relevance_page_token_ignores_the_merged_flag(tmp_path, monkeypatch):
+    # The merged flag only has meaning in modified order. A relevance token that
+    # carries it (only possible by hand-editing) must page as relevance does,
+    # not append a newest-first response to the page.
+    requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> Response:
+        if request.url.path.endswith("/search/query"):
+            sent = json.loads(request.content)["requests"][0]
+            requests.append(sent)
+            hits = [_hit(_resource(f"0{index}ITEM", f"file{index}.txt")) for index in range(sent["size"])]
+            return Response(200, json=_search_response(hits, total=50, more=True))
+        return _ok_handler(request)
+
+    _install_mock_client(monkeypatch, handler)
+    app = make_app(_config(tmp_path))
+    token = _encode_page_token(5, _fingerprint("file", None, None, "relevance", 5), merged=True)
+    async with _client(app) as client:
+        response = await client.post(
+            "/v1/connectors/sharepoint/search",
+            headers=_auth_header(),
+            json={"query": "file", "limit": 5, "page_token": token},
+        )
+    assert response.status_code == 200
+    assert len(response.json()["hits"]) == 5
+    assert [(request["from"], "sortProperties" in request) for request in requests] == [(5, False)]
+
+
 async def test_sharepoint_modified_sort_binds_time_zone_only_with_a_date_window(tmp_path, monkeypatch):
     # Early UTC hours, so all three fall on Nov 13 in both UTC and Auckland.
     hits = [_hit(_resource(f"{i:02}F", f"F{i}.txt", modified=f"2026-11-13T0{1 + i}:00:00Z")) for i in range(3)]
@@ -942,6 +1060,15 @@ async def test_sharepoint_modified_sort_binds_time_zone_only_with_a_date_window(
         )
         assert second.status_code == 200
         assert [hit["id"] for hit in second.json()["hits"]] == ["00F"]
+        # A refusal for a search whose token does not bind the zone leaves it
+        # out of the fields to repeat, since it cannot be the cause.
+        changed_limit = await client.post(
+            "/v1/connectors/sharepoint/search",
+            headers=_auth_header(),
+            json={**windowless, "limit": 3, "page_token": first.json()["next_page_token"]},
+        )
+        assert changed_limit.status_code == 422
+        assert "repeat the original query, dates, sort and limit" in changed_limit.json()["detail"]
         # With a window the zone decides which files are inside it, so it is bound,
         # and the refusal names it among the fields to repeat.
         first = await client.post("/v1/connectors/sharepoint/search", headers=_auth_header(), json=windowed)

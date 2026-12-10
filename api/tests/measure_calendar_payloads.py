@@ -103,9 +103,7 @@ def _description(rng: random.Random) -> str:
 
 def _event(rng: random.Random, event_id: str, start: datetime, attendee_count: int, summary: str = "") -> dict:
     attendees = _attendees(rng, attendee_count)
-    organizer = next(
-        (a for a in attendees if a.get("organizer")), {"email": SELF_EMAIL, "displayName": "Casey Viewer"}
-    )
+    organizer = next((a for a in attendees if a.get("organizer")), {"email": SELF_EMAIL, "displayName": "Casey Viewer"})
     minutes = rng.choice([15, 30, 30, 30, 45, 60, 60, 90])
     item = {
         "kind": "calendar#event",

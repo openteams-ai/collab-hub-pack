@@ -366,6 +366,7 @@ async def _search_and_read(p: dict, tmp_path, monkeypatch) -> tuple[Response, Re
 
             return search, read
 
+
 @pytest.mark.parametrize("case", CASES)
 async def test_gmail_payload_breakdown(case, tmp_path, monkeypatch):
     overrides, max_search_bytes = CASES[case]

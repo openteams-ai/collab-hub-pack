@@ -503,9 +503,7 @@ def _event_metadata(
         (_string(item.get("responseStatus")) for item in attendee_items if item.get("self") is True),
         "",
     )
-    attendee_details_partial = (
-        max_attendee_details is not None and len(attendee_items) > max_attendee_details
-    )
+    attendee_details_partial = max_attendee_details is not None and len(attendee_items) > max_attendee_details
     attendee_details = [
         CalendarAttendee(
             display_name=sanitize_connector_text(_string(item.get("displayName"))),

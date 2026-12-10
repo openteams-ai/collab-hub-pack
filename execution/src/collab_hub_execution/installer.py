@@ -360,11 +360,17 @@ class Installer:
             # the last live install of that lock does. An org-less install is of the no-org scope, shared by every
             # org-less install, as the hub's API already treats them as one tenant. An install whose removal is
             # asked for holds nothing (its workers are swept), so two removals of one lock do not each keep it for
-            # the other; one not yet fetched has no lock on record and may have this one, so it keeps the
-            # environment. What an install created after this listing materializes meanwhile is built again by its
-            # next worker.
+            # the other. Nor does one whose fetch failed: it is never resumed (a retry is a new install), and a fetch
+            # runs in the controller, so no worker of it ever mounted anything; were it counted, with no lock on
+            # record, it would keep every environment of its organization, and an org-less one of the same artifact
+            # (the one-live-install index does not cover a null organization) would keep the package for good. One
+            # that failed a later step still counts: it is recorded failed before its worker is gone, which may yet
+            # be writing the lock's environment. One not yet fetched has no lock on record and may have this one,
+            # so it keeps the environment. What an install created after this listing materializes meanwhile is
+            # built again by its next worker.
             others = [r for r in self.store.list(include_uninstalled=False)
-                      if r.id != row.id and r.org_id == row.org_id and r.uninstall_requested_by is None]
+                      if r.id != row.id and r.org_id == row.org_id and r.uninstall_requested_by is None
+                      and r.failed_step != "fetch"]
             package = _artifact_digest(row.reference)
             if any(_artifact_digest(r.reference) == package for r in others):
                 _log.info("install %s: %s is kept in the cache: another install of the organization holds it",

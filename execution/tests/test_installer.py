@@ -33,6 +33,7 @@ from collab_hub_execution import (
     OpStep,
     ResultEnvelope,
     RunState,
+    SqliteInstallStore,
     intents,
     inventory,
 )
@@ -559,6 +560,68 @@ def test_two_removals_of_one_lock_do_not_each_keep_it_and_an_unfetched_install_k
     store.request_uninstall(third.id, "alice")
     install.uninstall(third.id)
     assert evicted == [(str(reference), "acme", True)]
+
+
+def test_an_install_whose_fetch_failed_keeps_no_environment_of_its_organization(registry, tmp_path):
+    """A failed fetch leaves no lock on record, like an unfetched install, but it is never fetched again (a retry
+    is a new install), so it keeps nothing: every uninstall in its organization would keep its environment."""
+    reference = published(registry, tmp_path)
+    store = InMemoryInstallStore()
+    evicted = []
+    install = installer(store, InMemoryCogExecutor({str(reference): selecting()}), registry,
+                        evict=lambda ref, org, keep: evicted.append((ref, org, keep)) or True)
+    failed = store.create(row(f"{registry.host}/cogs/none@sha256:" + "1" * 64))
+    store.claim(failed.id, "one")
+    assert install.install(failed.id).failed_step == "fetch"
+    asked = store.create(row(reference))
+    store.claim(asked.id, "one")
+    assert install.install(asked.id).invokable
+    store.request_uninstall(asked.id, "alice")
+    install.uninstall(asked.id)
+    assert evicted == [(str(reference), "acme", False)]
+
+
+def test_an_org_less_install_whose_fetch_failed_keeps_no_package_of_the_same_artifact(registry, tmp_path):
+    """The one-live-install index does not cover a null organization, so two org-less installs of one artifact
+    can both be live. One whose fetch failed mounts nothing and never fetches, so it does not keep the package:
+    else neither removal would evict it, the failed one having no lock on record."""
+    reference = published(registry, tmp_path)
+    SqliteInstallStore.ensure_schema(tmp_path / "installs.sqlite")
+    store = SqliteInstallStore(tmp_path / "installs.sqlite")  # a null organization is distinct, as on Postgres
+    executor = InMemoryCogExecutor({str(reference): selecting()})
+    failed = store.create(row(reference, org=None))
+    store.claim(failed.id, "one")
+    assert installer(store, executor).install(failed.id).failed_step == "fetch"  # it reaches no registry
+    evicted = []
+    install = installer(store, executor, registry,
+                        evict=lambda ref, org, keep: evicted.append((ref, org, keep)) or True)
+    asked = store.create(row(reference, org=None))
+    store.claim(asked.id, "one")
+    assert install.install(asked.id).invokable
+    store.request_uninstall(asked.id, "alice")
+    install.uninstall(asked.id)
+    assert evicted == [(str(reference), None, False)]
+
+
+def test_an_install_whose_check_failed_still_keeps_the_environment_of_its_lock(registry, tmp_path):
+    """Unlike a failed fetch, an install that failed its check is recorded failed before its worker is gone, and
+    that worker may yet be writing the lock's environment, so it keeps the environment until it is removed."""
+    reference = published(registry, tmp_path)
+    sibling = published(registry, tmp_path, "ctx2")  # the same lock
+    store = InMemoryInstallStore()
+    evicted = []
+    executor = InMemoryCogExecutor({str(reference): selecting(check_ok=False), str(sibling): selecting()})
+    install = installer(store, executor, registry,
+                        evict=lambda ref, org, keep: evicted.append((ref, org, keep)) or True)
+    failed = store.create(row(reference))
+    store.claim(failed.id, "one")
+    assert install.install(failed.id).failed_step == "check"
+    asked = store.create(row(sibling))
+    store.claim(asked.id, "one")
+    assert install.install(asked.id).invokable
+    store.request_uninstall(asked.id, "alice")
+    install.uninstall(asked.id)
+    assert evicted == [(str(sibling), "acme", True)]
 
 
 def test_an_uninstall_at_remote_evicts_through_the_executor_in_its_organizations_scope(registry, tmp_path):

@@ -1280,7 +1280,9 @@ and `cogs/hermes`), and `make cog-publish COG=<path>` publishes to
 `PG_URL` moves the API's database; give the controller the same one as
 `TRACK`. On a port other than 8000, pass `API_PORT` to `make api-registry`,
 `make controller` (its workers claim against `HUB_URL`, which it sets) and
-`make cog-install`:
+`make cog-install`. For a second hub beside the default one, give it a
+database of its own, so the two controllers don't claim each other's
+installs and runs: `make psql`, run `CREATE DATABASE mine;`, then:
 
 ```sh
 make api-registry API_PORT=8120 PG_URL=postgresql://collab:collab@127.0.0.1:5432/mine

@@ -363,8 +363,11 @@ class RunRequest(BaseModel):
     steps: list[StepRequest] | None = Field(default=None, min_length=1, max_length=64)
     name: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
     """What to call the run in listings, e.g. ``hermes-on-claude``. A label: runs are found by their id."""
-    cog: str | None = Field(default=None, min_length=1, max_length=1024)
-    """The run-one form: an installed Cog, by its pinned reference, its digest or its install id."""
+    cog: str | None = Field(default=None, min_length=1, max_length=257)
+    """The run-one form: an installed Cog, by its pinned reference, its digest or its install id.
+
+    Capped as ``StepRequest.cog`` is, since this form becomes one such step: a longer name is a 422 here,
+    not a validation error inside the route."""
     entry_point: str | None = Field(default=None, min_length=1, max_length=128)
     input: Any = None
     gate: GateRequest | None = None

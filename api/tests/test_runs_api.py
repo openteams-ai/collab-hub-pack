@@ -231,6 +231,9 @@ async def test_a_step_naming_a_cog_the_hub_cannot_launch_is_refused_naming_those
             ]
         },
         {"steps": [{"name": "s", "cog": "echo", "entry_point": "run"}], "run_id": "mine"},
+        # The run-one form becomes a step, so it takes no longer a name than a step does.
+        {"cog": "x" * 258, "entry_point": "run"},
+        {"cog": "x" * 600, "entry_point": "run"},
     ],
 )
 async def test_a_malformed_op_is_refused(runs_client, body):

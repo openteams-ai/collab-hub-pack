@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 from collections.abc import Callable
 from contextlib import asynccontextmanager, nullcontext, suppress
 from pathlib import Path
@@ -10,7 +11,7 @@ from fastapi.exception_handlers import http_exception_handler, request_validatio
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -25,6 +26,7 @@ from .config import (
     build_cog_publish_store,
     build_cog_registry_serving,
     build_connector_store,
+    build_ended_web_sessions,
     build_frames_store,
     build_group_store,
     build_history_store,
@@ -66,6 +68,7 @@ from .frames.org_source import (
     single_org_declaration,
 )
 from .frames.orgs import OrgsUnavailableError, UnavailableOrgStore
+from .frames.service_callers import ServiceCallerAuthenticator, unsigned_bearer_tokens_allowed
 from .frames.store import ConcurrentFrameUpdateError
 from .path_protection import PathProtectionMiddleware, api_path, request_path
 from .routers import (
@@ -79,6 +82,7 @@ from .routers import (
     identity,
     invitations,
     invite,
+    membership,
     org_invitations,
     registry,
     tasks,
@@ -86,11 +90,13 @@ from .routers import (
     user_directory,
     web,
 )
+from .routers import installs as installs_router
 from .routers import runs as runs_router
 from .web.authz import platform_role_source_name, verify_web_route_protection
 from .web.guard import WebSessionGuardMiddleware
 from .web.pages import WebSecurityHeadersMiddleware
 from .web.surface import (
+    HOME_PATH,
     WEB_SURFACE_PREFIXES,
     build_web_surface,
     enforce_web_surface_map_access,
@@ -197,6 +203,54 @@ class McpAuthMiddleware(BaseHTTPMiddleware):
 logger = logging.getLogger("frames_server.core")
 
 
+def _self_authenticating_paths(*, registry_serving: bool, membership_api: bool) -> Callable[[str], bool]:
+    """The paths whose routes authenticate every request themselves.
+
+    The claim routes (/v1/claims) are always among them: they authenticate
+    every request with a worker's run token, which the hub's bearer auth would
+    refuse before they could.
+    """
+
+    predicates: list[Callable[[str], bool]] = [runs_router.claims_path]
+    if registry_serving:
+        predicates.append(registry.registry_path)
+    if membership_api:
+        predicates.append(membership.membership_api_path)
+    return lambda path: any(predicate(path) for predicate in predicates)
+
+
+def build_membership_api_authenticator(config: BaseConfig) -> ServiceCallerAuthenticator | None:
+    """The membership API's caller check, or ``None`` when no add-on is configured (issue #270).
+
+    Off by default: an empty ``frames.membership_api.client_ids`` mounts
+    nothing. When it is set, two preconditions fail the rollout rather than
+    the first request:
+
+    - organizations must come from membership rows (``membership`` or
+      ``single``). Under ``claims`` the hub does not read
+      ``collab_org_members``, so answering from it would describe a tenancy
+      the hub does not enforce.
+    - service tokens must be verifiable: a bearer JWKS URL, or the
+      local-development unsigned-token switches.
+    """
+
+    settings = config.frames.membership_api
+    if not settings.client_ids:
+        return None
+    if not org_source_resolves_membership():
+        raise RuntimeError(
+            "frames.membership_api.client_ids is set, but organizations are not resolved from membership:"
+            f" set {ORG_SOURCE_ENV}={ORG_SOURCE_MEMBERSHIP} (or ={ORG_SOURCE_SINGLE}), or remove the client ids."
+        )
+    if not os.environ.get("FRAMES_BEARER_JWKS_URL", "").strip() and not unsigned_bearer_tokens_allowed():
+        raise RuntimeError(
+            "frames.membership_api.client_ids is set, but no bearer JWKS URL (FRAMES_BEARER_JWKS_URL,"
+            " chart value frames.auth.bearer.jwksUrl) is configured to verify service tokens with."
+        )
+    logger.info("membership_api_enabled", extra={"client_ids": sorted(settings.client_ids)})
+    return ServiceCallerAuthenticator(settings.client_ids, audience=settings.audience or None)
+
+
 def _close_quietly(candidate: object) -> None:
     """Close something that may not be closeable, and never mask a shutdown.
 
@@ -294,9 +348,7 @@ def make_app(config: BaseConfig) -> FastAPI:
     # Pulls through the Hub (issue #179), when cogs.serve.enabled: the /v2/
     # surface and the registry sources it reads from, built on every replica
     # that serves it and independent of whether this process indexes.
-    cog_registry_serving = build_cog_registry_serving(
-        config, cog_catalog_store, postgres_pools, cog_publish_store
-    )
+    cog_registry_serving = build_cog_registry_serving(config, cog_catalog_store, postgres_pools, cog_publish_store)
     # The run API (/v1/runs): its Track is runs.track_path, else the hub's own database, else none
     # (the routes answer 503). Its router is the one module of the API that imports the execution
     # package, which writes intent and reads runs and never constructs an executor.
@@ -313,9 +365,13 @@ def make_app(config: BaseConfig) -> FastAPI:
                 " organization store: set the shared frames.postgres URL (or"
                 " frames.orgs.backend=memory for local development)."
             )
+    if org_source_resolves_membership() or config.web.enabled:
         # And the schema behind it must be new enough to serve (issue #96).
-        # This is the first consumer of the collab_ tables, so it is the first
-        # build that a version skew can actually break.
+        # Membership is the first consumer of the collab_ tables; the web
+        # surface is another once it runs on frames.postgres (its ended
+        # sessions, collab_ version 18), and without this an autoMigrate:false
+        # deployment behind on the schema 503s every sign-in instead of failing
+        # its rollout. A no-op without frames.postgres.url.
         preflight_collab_schema(config, postgres_pools)
     single_org = single_org_declaration()
     if single_org is not None:
@@ -335,6 +391,7 @@ def make_app(config: BaseConfig) -> FastAPI:
                 "member_sources": sorted(single_org.member_sources),
             },
         )
+    membership_api_authenticator = build_membership_api_authenticator(config)
     # Logged here rather than during config validation, which runs before
     # logging is configured.
     for flag in config.features.retired_names:
@@ -382,9 +439,7 @@ def make_app(config: BaseConfig) -> FastAPI:
             # Created once here, where the sizing config is in hand and we're
             # already inside the event loop — so the route needs no lazy
             # get-or-create dance and its no-await-between invariant disappears.
-            app.state.github_api_get_semaphore = asyncio.Semaphore(
-                config.connectors.github.api_get_max_concurrency
-            )
+            app.state.github_api_get_semaphore = asyncio.Semaphore(config.connectors.github.api_get_max_concurrency)
             # Observe-only gauge of how many requests are in the acquire phase
             # (queued for a permit). A plain int is safe here: asyncio is
             # single-threaded and the route never awaits between reading and
@@ -398,6 +453,7 @@ def make_app(config: BaseConfig) -> FastAPI:
             app.state.cog_indexer = cog_indexing.indexer if cog_indexing is not None else None
             app.state.cog_registry_sources = cog_indexing.indexer.sources if cog_indexing is not None else []
             app.state.cog_registry_serving = cog_registry_serving
+            app.state.cog_install_users = frozenset(config.cogs.install.allowed_users)
             cog_index_task: asyncio.Task | None = None
             if cog_indexing is not None and cog_indexing.sweeps:
                 indexer = cog_indexing.indexer
@@ -516,6 +572,7 @@ def make_app(config: BaseConfig) -> FastAPI:
         redoc_url=None,
         openapi_url=None,
     )
+    app.state.membership_api_authenticator = membership_api_authenticator
     # Added first, so it sits *inside* the observability middleware: a request
     # rejected here still gets a request id, a log line, and a metrics sample.
     # CORS is added after it and therefore stays outside both credential
@@ -572,7 +629,15 @@ def make_app(config: BaseConfig) -> FastAPI:
         # itself, with the challenge registry clients need to find its token
         # endpoint; this middleware's refusal would pre-empt it with the Hub
         # API's envelope. Not a map entry, so no operator rule can undo it.
-        self_authenticating=registry.registry_path if cog_registry_serving is not None else None,
+        #
+        # The claim routes (/v1/claims) authenticate every request with a
+        # worker's run token, and the membership API (issue #270) with an
+        # add-on's service token: its callers have no membership of their own
+        # and would be refused `no_organization` by the people check.
+        self_authenticating=_self_authenticating_paths(
+            registry_serving=cog_registry_serving is not None,
+            membership_api=membership_api_authenticator is not None,
+        ),
         unauthorized_response=_unauthorized_response,
         authenticate_error_response=_authenticate_error_response,
     )
@@ -604,10 +669,13 @@ def make_app(config: BaseConfig) -> FastAPI:
         app.add_middleware(WebSecurityHeadersMiddleware, prefixes=WEB_SURFACE_PREFIXES)
 
     @app.get("/", include_in_schema=False)
-    async def home() -> HTMLResponse:
-        # The hub landing-page tile points at this origin, so the root serves
-        # a small directory of the browser-facing pages instead of jumping
-        # straight to the API docs.
+    async def home() -> Response:
+        # Where the browser pages run, the root opens the Collab Hub home page,
+        # so this host and the hub's address show the same page. Otherwise it
+        # serves a small directory of the browser-facing pages instead of
+        # jumping straight to the API docs.
+        if config.web.enabled:
+            return RedirectResponse(f"{app.root_path}{HOME_PATH}", status_code=status.HTTP_303_SEE_OTHER)
         return HTMLResponse(
             """<!DOCTYPE html>
 <html lang="en">
@@ -798,6 +866,9 @@ def make_app(config: BaseConfig) -> FastAPI:
     app.include_router(tasks.devices_router, prefix="/v1")
     app.include_router(tasks.notifications_router, prefix="/v1")
     app.include_router(tasks.runs_router, prefix="/v1")
+    # The installs (#105), before the catalog's routes: `/v1/cogs/{cog_id}` takes a path, and `installs` is
+    # not a Cog id.
+    app.include_router(installs_router.router, prefix="/v1")
     # The Cog catalog read API (#85). /v1 only: it post-dates the unprefixed
     # legacy mounts, so there is no old client to keep answering.
     app.include_router(cogs.router, prefix="/v1")
@@ -806,16 +877,23 @@ def make_app(config: BaseConfig) -> FastAPI:
         # /v2/ there and nowhere else. Absent unless cogs.serve.enabled.
         app.include_router(registry.router)
     app.include_router(runs_router.router, prefix="/v1")
+    # The keyed claim, for workers, authorized by the run token (docs/cog-execution/op-cog-seam.md).
+    app.include_router(runs_router.claims_router, prefix="/v1")
     # Who is calling, and how the collab-hub CLI signs in. /auth/cli is public:
     # the hardened map lists it, since a client asks it before it holds a token.
     app.include_router(identity.router, prefix="/v1")
+    if membership_api_authenticator is not None:
+        # Organization membership for add-on services (issue #270). Absent
+        # unless a deployment names the add-ons allowed to read it.
+        membership.register_exception_handlers(app)
+        app.include_router(membership.router, prefix="/v1")
 
     if config.web.enabled:
         # The browser surface (issue #88): session sign-in and the page
         # scaffolding the invitation pages build on. Its routes authenticate
         # themselves with the web session cookie — the protection map must
         # leave /web public, which the precondition check above enforced.
-        web_surface = build_web_surface(config)
+        web_surface = build_web_surface(config, ended_sessions=build_ended_web_sessions(config, postgres_pools))
         app.state.web_surface = web_surface
         web.register_exception_handlers(app)
         # The invitation-acceptance page (issue #90) rides on that surface as

@@ -33,6 +33,7 @@ WAITING = replace(CONTEXTS["run"], state=RunState.WAITING_AT_GATE, open_step="s"
 # One event per declared transition, with arguments that reach its target.
 SCENARIOS = [
     (CONTEXTS["install"], "fetch", {}, InstallState.FETCHED),
+    (CONTEXTS["install"], "uninstall", {}, InstallState.UNINSTALLED),
     (replace(CONTEXTS["install"], state=InstallState.FETCHED), "admit_binding", {"binding": "b1"}, InstallState.BOUND),
     (replace(CONTEXTS["install"], state=InstallState.FETCHED), "refuse_binding", {"reason": "no model"},
      InstallState.FETCHED),
@@ -66,6 +67,7 @@ SCENARIOS = [
     (replace(CONTEXTS["step_attempt"], state=StepAttemptState.RESERVED), "commit", {}, StepAttemptState.COMMITTED),
     (replace(CONTEXTS["step_attempt"], state=StepAttemptState.RESERVED), "worker_lost", {},
      StepAttemptState.OUTCOME_UNKNOWN),
+    (replace(CONTEXTS["step_attempt"], state=StepAttemptState.RESERVED), "release", {}, StepAttemptState.INVOKED),
     (replace(CONTEXTS["step_attempt"], state=StepAttemptState.COMMITTED), "record", {}, StepAttemptState.RECORDED),
     (replace(CONTEXTS["step_attempt"], state=StepAttemptState.OUTCOME_UNKNOWN), "reconcile", {"actor": "ops"},
      StepAttemptState.RECORDED),

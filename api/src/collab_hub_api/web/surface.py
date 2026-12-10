@@ -15,6 +15,7 @@ import os
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from urllib.parse import urlencode
 
 from fastapi import Request
 from fastapi.routing import APIRoute
@@ -27,8 +28,10 @@ from ..frames.org_source import (
     org_source_resolves_membership,
 )
 from ..path_protection import resolve_access
-from .oidc import invalid_realm_url_reason, realm_endpoints
-from .session import SessionCodec
+from .ended_sessions import EndedWebSessions, InMemoryEndedWebSessions
+from .oidc import invalid_realm_url_reason, realm_endpoints, realm_logout_endpoint
+from .oidc import logout_url as oidc_logout_url
+from .session import SessionCodec, WebSession
 
 BEARER_ISSUER_ENV = "FRAMES_BEARER_ISSUER"
 """Fallback source for the realm URL, read at startup: the web client lives in
@@ -38,6 +41,14 @@ that realm once should not have to name it twice."""
 LANDING_PATH = "/web"
 SIGNIN_PATH = "/web/signin"
 CALLBACK_PATH = "/web/oidc/callback"
+BACKCHANNEL_LOGOUT_PATH = "/web/oidc/backchannel-logout"
+"""Where Keycloak tells the Hub a realm session ended (OpenID Back-Channel Logout 1.0).
+
+Called server to server, by the realm, never by a browser: it holds no session
+and no CSRF token, so it is in :data:`PUBLIC_WEB_PATHS`, and the logout token
+it carries is its whole authentication (``web.oidc.verify_logout_token``).
+Registered on the ``collab-web`` client as ``backchannel.logout.url``
+(openteams-ai/subscription-manager-pack#79)."""
 SIGNOUT_PATH = "/web/signout"
 SIGNED_OUT_PATH = "/web/signed-out"
 
@@ -197,6 +208,104 @@ acceptance page is: a static document, rendered from constants, reading
 nothing from the request, with nothing to act on.
 """
 
+HOME_PATH = "/web/home"
+
+DEFAULT_SIGNIN_TARGET = HOME_PATH
+"""Where a sign-in with no (or no acceptable) ``next`` lands (#335).
+
+The home page, not the operations overview at :data:`LANDING_PATH`: that page
+is for operators, who reach it by its link, and landing everyone else there
+after "Sign in again" looked like sign-in had gone somewhere wrong."""
+"""The Collab Hub home page: where a person arriving at the hub's address
+lands, signed in or not. The copy and layout live in :mod:`.home`.
+
+In :data:`PUBLIC_WEB_PATHS` **by design**: its audience includes people with
+no account yet, who are offered sign-in and sign-up from it. It is anonymous
+*safely*: a GET that changes nothing, whose links come from configuration.
+With a session it also shows who is signed in and the sign-out form, read
+from the session cookie the way every page of this surface reads it.
+"""
+
+ACCOUNT_PATH = "/web/account"
+"""The signed-in person's account page, in the home page's look and theme.
+Requires a session like every route not in :data:`PUBLIC_WEB_PATHS`."""
+
+BILLING_PATH = f"{ACCOUNT_PATH}/billing"
+"""The hub's old Billing address. Requires a session; forwards to
+``web.account_page_url`` when one is set and is not found otherwise."""
+
+HOME_STYLE_PATH = f"{WEB_PATH_PREFIX}/home.css"
+"""The home page's stylesheet. Public like :data:`STYLE_ASSET_PATH`: the page
+it styles is shown to people with no session."""
+
+HOME_MARK_PATH = f"{WEB_PATH_PREFIX}/collab-mark.svg"
+"""The Collab mark: the home page's logo and its tab icon. Public like
+:data:`WEB_LOGO_PATH`."""
+
+HOME_FONT_FILES = (
+    "ibm-plex-sans-400.woff2",
+    "ibm-plex-sans-500.woff2",
+    "ibm-plex-sans-600.woff2",
+    "ibm-plex-sans-700.woff2",
+    "cascadia-code-400.woff2",
+    "ibm-plex-mono-400.woff2",
+)
+"""The home page's typefaces, shipped in ``web/fonts`` with their OFL licences.
+Served from this origin so the page names no font host in its CSP."""
+
+HOME_FONT_PATHS = tuple(f"{WEB_PATH_PREFIX}/fonts/{name}" for name in HOME_FONT_FILES)
+
+HOME_SHOT_FILES = tuple(
+    f"{view}-{scheme}.jpg" for view in ("frames", "hub", "hub-usage") for scheme in ("dark", "light")
+)
+"""Real screenshots of the Collab web client the home page shows, one per view
+and theme, shipped in ``web/shots``."""
+
+HOME_MODEL_LOGOS = (
+    "anthropic",
+    "openai",
+    "gemini",
+    "xai",
+    "meta",
+    "mistral",
+    "deepseek",
+    "qwen",
+    "moonshot",
+    "zai",
+    "minimax",
+    "cohere",
+    "nvidia",
+)
+"""Provider logos for the model picker, shipped in ``web/models`` (see SOURCE.txt there)."""
+
+HOME_CONNECTOR_LOGOS = ("gmail", "google-drive", "google-calendar", "slack", "github", "notion", "sharepoint")
+"""Logos of the tools Collab connects to, shipped in ``web/connectors`` (see SOURCE.txt there)."""
+
+HOME_THEME_SCRIPT_PATH = f"{WEB_PATH_PREFIX}/theme.js"
+"""The hub pages' theme switch and menus, loaded in ``<head>`` so the theme is
+set before the page draws."""
+
+HOME_SCRIPT_PATH = f"{WEB_PATH_PREFIX}/home.js"
+"""The home page's one script: the demo Collab window (model picker, mock chat).
+Served from this origin; the page's CSP allows ``script-src 'self'`` and
+nothing inline. No other page runs it; the home and account
+pages both run :data:`HOME_THEME_SCRIPT_PATH`."""
+
+HOME_ASSETS = {
+    **{path: (f"fonts/{name}", "font/woff2") for path, name in zip(HOME_FONT_PATHS, HOME_FONT_FILES, strict=True)},
+    **{f"{WEB_PATH_PREFIX}/shots/{name}": (f"shots/{name}", "image/jpeg") for name in HOME_SHOT_FILES},
+    **{f"{WEB_PATH_PREFIX}/models/{name}.svg": (f"models/{name}.svg", "image/svg+xml") for name in HOME_MODEL_LOGOS},
+    **{
+        f"{WEB_PATH_PREFIX}/connectors/{name}.svg": (f"connectors/{name}.svg", "image/svg+xml")
+        for name in HOME_CONNECTOR_LOGOS
+    },
+    HOME_SCRIPT_PATH: ("home.js", "text/javascript; charset=utf-8"),
+    HOME_THEME_SCRIPT_PATH: ("theme.js", "text/javascript; charset=utf-8"),
+}
+"""Every file the home page loads besides its stylesheet and mark: public path
+-> (file under ``web/``, media type). Public like :data:`HOME_STYLE_PATH`: the
+page that uses them has no session."""
+
 TERMS_PATH = "/web/terms"
 """The Terms of Service (#95). The copy lives in :mod:`.terms_of_service`.
 
@@ -287,9 +396,14 @@ PUBLIC_WEB_PATHS = frozenset(
     {
         SIGNIN_PATH,
         CALLBACK_PATH,
+        BACKCHANNEL_LOGOUT_PATH,
         SIGNED_OUT_PATH,
         STYLE_ASSET_PATH,
         WEB_LOGO_PATH,
+        HOME_PATH,
+        HOME_STYLE_PATH,
+        HOME_MARK_PATH,
+        *HOME_ASSETS,
         ACCEPT_PAGE_PATH,
         DATA_STATEMENT_PATH,
         TERMS_PATH,
@@ -300,7 +414,11 @@ PUBLIC_WEB_PATHS = frozenset(
 
 Each earns it: sign-in and the callback are how a session comes into
 existence, the signed-out confirmation is shown to a browser that no longer
-has one, and the stylesheet is a startup constant containing nothing. Every
+has one, and the stylesheet is a startup constant containing nothing.
+:data:`BACKCHANNEL_LOGOUT_PATH` is the one ``POST`` here: its caller is
+Keycloak, server to server, which holds no session and no CSRF token, and
+what authenticates it is the realm-signed logout token in its body, verified
+as strictly as an ID token. All it can do is end a session. Every
 other route under a guarded prefix — including every route a later issue
 adds — inherits the router's session dependency and is authenticated by
 default. Enforced twice on purpose: by the router default, and by a test that
@@ -448,6 +566,21 @@ class WebSurface:
     codec: SessionCodec
     session_lifetime_seconds: int
     public_base_url: str
+    ended_sessions: EndedWebSessions
+    """Realm sessions that have ended (``web.ended_sessions``).
+
+    Required, with no default: a surface that could be built without one would
+    accept every ended session, and nothing would say so."""
+    account_page_url: str = ""
+    """The external account page the signed-in navigation links to; empty = no link."""
+    desktop_download_url: str = ""
+    """The home page's desktop download link; empty = no link."""
+    docs_url: str = ""
+    """The home page's docs link; empty = no link."""
+    hub_domain: str = ""
+    """The domain the home page's links are built from; empty = the issuer's host without ``keycloak.``."""
+    web_client: bool = False
+    """Whether the hub runs the web client; off (the default) = the pages render no links into it."""
 
     def __post_init__(self) -> None:
         if self.session_lifetime_seconds <= 0:
@@ -455,9 +588,9 @@ class WebSurface:
         if self.session_lifetime_seconds > WEB_SESSION_LIFETIME_CEILING_SECONDS:
             raise ValueError(
                 f"web session lifetime {self.session_lifetime_seconds}s exceeds the"
-                f" {WEB_SESSION_LIFETIME_CEILING_SECONDS}s ceiling: the session cookie is"
-                " stateless and cannot be revoked before it expires, so this bound is the"
-                " documented exposure window and may be lowered, never raised"
+                f" {WEB_SESSION_LIFETIME_CEILING_SECONDS}s ceiling: a session cookie whose"
+                " realm session never ends keeps verifying until it expires, so this bound"
+                " is the documented exposure window and may be lowered, never raised"
             )
 
     def session_max_age(self) -> int:
@@ -485,15 +618,41 @@ class WebSurface:
         base = self.public_base_url or str(request.base_url)
         return f"{base.rstrip('/')}{CALLBACK_PATH}"
 
+    def logout_url(self, request: Request, session: WebSession, *, next_path: str | None) -> str:
+        """Where sign-out sends the browser to end the realm session (#335).
+
+        Keycloak returns the browser to ``post_logout_redirect_uri``, which it
+        checks against the client's registered list just as it checks
+        ``redirect_uri``, so the base comes from the same place
+        :meth:`redirect_uri`'s does. ``next_path`` is one sign-in's allowlist
+        already accepted; the signed-out page re-checks it anyway.
+        """
+
+        base = (self.public_base_url or str(request.base_url)).rstrip("/")
+        landing = f"{base}{SIGNED_OUT_PATH}"
+        if next_path and next_path != DEFAULT_SIGNIN_TARGET:
+            landing += f"?{urlencode({'next': next_path})}"
+        return oidc_logout_url(
+            logout_endpoint=realm_logout_endpoint(self.issuer_url),
+            client_id=self.client_id,
+            post_logout_redirect_uri=landing,
+            id_token_hint=session.id_token,
+        )
+
     def now(self) -> int:
         return int(time.time())
 
 
-def build_web_surface(config: BaseConfig) -> WebSurface:
+def build_web_surface(config: BaseConfig, *, ended_sessions: EndedWebSessions | None = None) -> WebSurface:
     """Construct the surface from validated configuration.
 
     Call :func:`enforce_web_surface_preconditions` first; this function
     assumes the configuration already passed it.
+
+    ``ended_sessions`` is what ``make_app`` builds from the shared database
+    (``config.build_ended_web_sessions``). Without one, the store is in memory:
+    a caller with no app (a test of the surface's own methods) has no replicas
+    to share it with.
     """
 
     web = config.web
@@ -510,7 +669,31 @@ def build_web_surface(config: BaseConfig) -> WebSurface:
         codec=SessionCodec(web.session_secret),
         session_lifetime_seconds=web.session_lifetime_seconds,
         public_base_url=web.public_base_url.strip(),
+        ended_sessions=(
+            ended_sessions
+            if ended_sessions is not None
+            else InMemoryEndedWebSessions(clamped_session_lifetime(web.session_lifetime_seconds))
+        ),
+        account_page_url=web.account_page_url,
+        desktop_download_url=web.desktop_download_url,
+        docs_url=web.docs_url,
+        hub_domain=web.hub_domain,
+        web_client=web.web_client,
     )
+
+
+def account_page_url(request: Request) -> str:
+    """The configured account link for the app serving ``request``; ``""`` = none.
+
+    Read from the surface the app was built with -- configuration, never
+    anything the request carries -- so the one ``href`` every signed-in page
+    renders cannot be steered by a caller. Empty, the same spelling
+    ``WebConfig`` and ``WebSurface`` use, when the deployment set nothing
+    (the default) or the surface is not mounted at all.
+    """
+
+    surface = getattr(request.app.state, "web_surface", None)
+    return surface.account_page_url if surface is not None else ""
 
 
 def _resolve_issuer_url(configured: str) -> str:
@@ -614,6 +797,9 @@ def enforce_web_surface_preconditions(config: BaseConfig) -> None:
         LANDING_PATH,
         SIGNIN_PATH,
         CALLBACK_PATH,
+        # Keycloak's back-channel logout carries a logout token, not an API
+        # credential; refused by the map, no logout would ever reach the Hub.
+        BACKCHANNEL_LOGOUT_PATH,
         SIGNOUT_PATH,
         SIGNED_OUT_PATH,
         STYLE_ASSET_PATH,
@@ -717,10 +903,7 @@ def enforce_web_surface_map_access(
 def on_admin_panel(path: str) -> bool:
     """Whether *path* is the panel's document or one of its bundle files."""
 
-    return (
-        path in (ADMIN_PANEL_DOCUMENT, ADMIN_PANEL_REDIRECT)
-        or path.startswith(ADMIN_PANEL_ASSETS_PREFIX)
-    )
+    return path in (ADMIN_PANEL_DOCUMENT, ADMIN_PANEL_REDIRECT) or path.startswith(ADMIN_PANEL_ASSETS_PREFIX)
 
 
 def answers_json(path: str) -> bool:

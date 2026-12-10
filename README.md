@@ -20,7 +20,7 @@ The API is a FastAPI service exposing:
 - **Frames** — workspace-scoped saved Markdown context, suggestions, and
   active-frame selection.
 - **Connectors** — read access to workspace tools: Slack, Gmail, Google
-  Calendar, and Google Drive.
+  Calendar, Google Drive, GitHub, Notion, and SharePoint.
 - **User directory** — org/workspace identity resolved from Keycloak.
 - **Scheduled tasks**, **usage**, and an **MCP server** exposing the above to
   MCP-speaking clients.
@@ -80,16 +80,23 @@ controllers, one picks up each run
 ## Known limitations
 
 - **The `none` durability backend does not survive a restart.** Cog execution
-  runs Ops on `none` today: nothing is checkpointed, so a run in flight — or
+  runs Ops on `none`: nothing is checkpointed, so a run in flight — or
   waiting at a Gate — when its host stops is recorded `interrupted` when a host
-  starts again, and continues only when someone retries it. `dbos` (#104) is
-  the backend that resumes runs; see
+  starts again, and continues only when someone retries it. The retry never
+  repeats a step's side effect: a worker reserves its step's key on the hub
+  before it acts and commits its result after (the keyed claim), so the retry
+  is answered with that result, or ends `outcome-unknown` for a person to
+  settle. `dbos` (#104) is the backend that resumes runs; see
   [`docs/cog-execution/runs.md`](docs/cog-execution/runs.md).
-- **Cogs on a deployed hub run in the API's pod.** Every hub serves the run
-  API (`/v1/runs`) on its own database. With `runs.controller.enabled`, a run
-  controller beside the API runs the Cogs the image ships as processes of that
-  pod, not isolated from the hub: for a development hub. Cogs in pods of their
-  own come later. See
+- **Cogs on a deployed hub run from their artifacts, bound once at install.**
+  Every hub serves the run API (`/v1/runs`) on its own database. With
+  `runs.controller.enabled` and `location: remote`, a run controller of its
+  own installs each Cog by digest from the catalog (`POST /v1/cogs/installs`:
+  fetched, bound by the Cog's own `resolve`, checked) and runs it as a pod
+  pulled from its artifact; with `location: local`, for a development hub,
+  the controller runs the Cogs the image ships as processes of the API's pod,
+  not isolated from the hub. A Cog bound at install keeps that binding until
+  it is installed again. See
   [`docs/standalone-deployment.md`](docs/standalone-deployment.md#running-cogs-beside-the-api)
   and [`examples/cog-local`](examples/cog-local/README.md).
 
@@ -127,13 +134,17 @@ npm ci --ignore-scripts && npm test          # the admin panel (Vitest)
 ```
 
 CI runs both: the `test` job runs pytest against a real Postgres service, and
-the `admin-ui` job runs `npm ci`, `npm audit`, the typecheck, Vitest and the
-production build.
+the `admin-ui` job runs `npm ci`, `npm audit` (through
+[`scripts/check_npm_audit.py`](scripts/check_npm_audit.py), which accepts only
+the advisories [`api/admin-ui/audit-allowlist.json`](api/admin-ui/audit-allowlist.json)
+lists, until each entry expires, and warns on an entry whose advisory is no
+longer reported), the typecheck, Vitest and the production build.
 
 ## Documentation
 
 Setup and reference docs — connector setup, [connector discovery](docs/connector-discovery.md), Frames, operations, the
-[Cog registry](docs/cog-registry.md), [feature flags](docs/feature-flags.md) — live in [`docs/`](docs/).
+[Cog registry](docs/cog-registry.md), [feature flags](docs/feature-flags.md), the
+[organization membership API for add-on services](docs/membership-api.md) — live in [`docs/`](docs/).
 
 The basis for Cog and Op execution — vocabulary, the Op–Cog seam, the
 result envelope, the sensitivity model — is in

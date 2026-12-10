@@ -24,13 +24,14 @@ from urllib.parse import urlencode
 
 from fastapi import Depends, Request
 from fastapi.routing import APIRoute
+from starlette.concurrency import run_in_threadpool
 from starlette.routing import Mount, WebSocketRoute
 
 from ..frames.orgs import ROLE_OWNER, OrgStore, OrgsUnavailableError
 from ..path_protection import request_path
 from .forms import FORM_CONTENT_TYPE, MULTIPART_CONTENT_TYPE, form_fields, media_type
 from .session import SESSION_COOKIE, WebSession, csrf_token_matches
-from .surface import SIGNIN_PATH, WebSurface
+from .surface import SIGNIN_PATH, SIGNOUT_PATH, WebSurface
 
 logger = logging.getLogger("frames_server.web")
 
@@ -66,6 +67,15 @@ class WebAuthorizationUnavailable(Exception):
     """
 
 
+class WebSessionUndecidable(WebAuthorizationUnavailable):
+    """Whether the session's realm session has ended could not be looked up.
+
+    A subclass of :class:`WebAuthorizationUnavailable` so it renders the same
+    503 page through the same handler: the ended-session store's database is
+    down, and "cannot tell" must never be read as "still signed in".
+    """
+
+
 class WebAuthRequired(Exception):
     """No valid session; the browser should be sent to sign in.
 
@@ -94,17 +104,91 @@ def _surface(request: Request) -> WebSurface:
     return surface
 
 
-def get_web_session(request: Request) -> WebSession | None:
-    """The request's verified web session, or ``None``.
+_SESSION_STATE_KEY = "collab_web_session"
+"""Where :func:`get_web_session` keeps its answer on the request's ``state``.
+
+The guard and the route's ``require_web_session`` both ask on a guarded page;
+the second asks the same question of the same cookie, so it gets the first's
+answer instead of a second lookup. Keyed by the cookie value, so the answer is
+never reused for a different cookie.
+"""
+
+
+async def get_web_session(request: Request) -> WebSession | None:
+    """The request's **live** web session, or ``None``. The one place that decides.
 
     ``None`` for absent, tampered, foreign-purpose, and expired cookies alike
-    — see ``SessionCodec.decode``.
+    — see ``SessionCodec.decode`` — and for a cookie whose realm session has
+    ended (a back-channel logout named its ``sid``, or this surface's own Log
+    out recorded it; ``web.ended_sessions``). An ended session is exactly no
+    session: there is no third answer for a caller to forget to handle.
+
+    Every reader of the session cookie comes through here: the session guard
+    (``web.guard``), ``require_web_session`` and the role dependencies built
+    on it, and the pages that render for anyone but read a session when there
+    is one (the home page, sign-in's shortcut, the acceptance page). Log out
+    alone reads it through :func:`signed_session_for_signout` instead, so it
+    works while this lookup cannot be made. A new reader that decodes the
+    cookie itself would accept an ended session; the test that finds every
+    decode of the session cookie is there to say so.
+
+    Async because the lookup may be a database read: it runs on a worker
+    thread, so the event loop never waits on it. A lookup that fails raises —
+    "cannot tell whether this session ended" is never read as "it did not".
+    """
+
+    value = request.cookies.get(SESSION_COOKIE)
+    if not value:
+        return None
+    state = request.scope.setdefault("state", {})
+    remembered = state.get(_SESSION_STATE_KEY)
+    if remembered is not None and remembered[0] == value:
+        return remembered[1]
+    surface = _surface(request)
+    session = surface.codec.decode_session(value)
+    if session is not None and await _has_ended(surface, session.sid):
+        logger.info("web_session_ended_refused", extra={"user": session.user})
+        session = None
+    state[_SESSION_STATE_KEY] = (value, session)
+    return session
+
+
+async def _has_ended(surface: WebSurface, sid: str) -> bool:
+    try:
+        return await run_in_threadpool(surface.ended_sessions.has_ended, sid)
+    except Exception as exc:
+        raise WebSessionUndecidable(f"the ended-session lookup failed: {type(exc).__name__}") from exc
+
+
+def signed_session_for_signout(request: Request) -> WebSession | None:
+    """The session cookie, verified, **without** asking whether it ended. Log out only.
+
+    Signature, purpose and expiry are checked exactly as for every reader; the
+    ended-session lookup is not made. Ending a session that has already ended
+    (or whose state cannot be looked up) is always safe, and Log out must keep
+    working while the ended-session store is down: with the lookup, a broken
+    database answered Log out with a 503, left the cookie in place and never
+    sent the browser to the realm.
+
+    The second, and last, reader of the cookie besides :func:`get_web_session`.
+    Its callers are the session guard for :data:`~.surface.SIGNOUT_PATH` alone
+    and :func:`require_signout_session`; the test that finds every decode of
+    the session cookie names both functions and nothing else.
     """
 
     value = request.cookies.get(SESSION_COOKIE)
     if not value:
         return None
     return _surface(request).codec.decode_session(value)
+
+
+async def require_signout_session(request: Request) -> WebSession:
+    """Dependency: :func:`require_web_session` for Log out, without the liveness lookup."""
+
+    session = signed_session_for_signout(request)
+    if session is None:
+        raise WebAuthRequired(_next_path(request))
+    return session
 
 
 def _next_path(request: Request) -> str:
@@ -115,10 +199,10 @@ def _next_path(request: Request) -> str:
     return path
 
 
-def require_web_session(request: Request) -> WebSession:
-    """Dependency: a valid web session, or a redirect through sign-in."""
+async def require_web_session(request: Request) -> WebSession:
+    """Dependency: a live web session, or a redirect through sign-in."""
 
-    session = get_web_session(request)
+    session = await get_web_session(request)
     if session is None:
         raise WebAuthRequired(_next_path(request))
     return session
@@ -176,15 +260,27 @@ def route_runs_dependency(route: object, target: object) -> bool:
 
 
 def route_enforces_session(route: object) -> bool:
-    """Whether *route* runs :func:`require_web_session` before its endpoint."""
+    """Whether *route* runs :func:`require_web_session` before its endpoint.
 
-    return route_runs_dependency(route, require_web_session)
+    Log out's :func:`require_signout_session` counts at :data:`~.surface.SIGNOUT_PATH`
+    and nowhere else.
+    """
+
+    if route_runs_dependency(route, require_web_session):
+        return True
+    return getattr(route, "path", None) == SIGNOUT_PATH and route_runs_dependency(route, require_signout_session)
 
 
 def route_enforces_csrf(route: object) -> bool:
-    """Whether *route* runs :func:`require_csrf` before its endpoint."""
+    """Whether *route* runs :func:`require_csrf` before its endpoint.
 
-    return route_runs_dependency(route, require_csrf)
+    Log out's :func:`require_signout_csrf` counts at :data:`~.surface.SIGNOUT_PATH`
+    and nowhere else.
+    """
+
+    if route_runs_dependency(route, require_csrf):
+        return True
+    return getattr(route, "path", None) == SIGNOUT_PATH and route_runs_dependency(route, require_signout_csrf)
 
 
 UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -315,17 +411,13 @@ def offending_web_routes(
     return offenders
 
 
-def unprotected_web_routes(
-    routes: Iterable[object], *, prefixes: Sequence[str] | None = None
-) -> list[str]:
+def unprotected_web_routes(routes: Iterable[object], *, prefixes: Sequence[str] | None = None) -> list[str]:
     """The offending paths, sorted — the readable form of the check."""
 
     return sorted({getattr(route, "path", "") for route, _ in offending_web_routes(routes, prefixes=prefixes)})
 
 
-def stray_page_routes(
-    routes: Iterable[object], *, prefixes: Sequence[str] | None = None
-) -> list[str]:
+def stray_page_routes(routes: Iterable[object], *, prefixes: Sequence[str] | None = None) -> list[str]:
     """Browser-page routes registered outside every guarded prefix.
 
     A page is identified by the thing that makes it one: it depends on
@@ -358,9 +450,7 @@ def stray_page_routes(
     return sorted(set(stray))
 
 
-def stale_csrf_exemptions(
-    routes: Iterable[object], *, prefixes: Sequence[str] | None = None
-) -> list[str]:
+def stale_csrf_exemptions(routes: Iterable[object], *, prefixes: Sequence[str] | None = None) -> list[str]:
     """Declared CSRF exemptions that a mounted route contradicts.
 
     An entry in :data:`~.surface.CSRF_ENFORCED_IN_ROUTE` is a reviewed claim:
@@ -444,9 +534,7 @@ def stale_csrf_exemptions(
     return sorted(set(stale))
 
 
-def verify_csrf_exemptions_are_live(
-    routes: Iterable[object], *, prefixes: Sequence[str] | None = None
-) -> None:
+def verify_csrf_exemptions_are_live(routes: Iterable[object], *, prefixes: Sequence[str] | None = None) -> None:
     """Refuse a rollout whose CSRF exemptions no longer describe their routes."""
 
     stale = stale_csrf_exemptions(routes, prefixes=prefixes)
@@ -460,9 +548,7 @@ def verify_csrf_exemptions_are_live(
     )
 
 
-def verify_web_route_protection(
-    routes: Iterable[object], *, prefixes: Sequence[str] | None = None
-) -> None:
+def verify_web_route_protection(routes: Iterable[object], *, prefixes: Sequence[str] | None = None) -> None:
     """Refuse to serve a surface with an unprotected route. Raises on offenders.
 
     **This is a rollout gate, not a runtime control**, and the distinction is
@@ -585,9 +671,7 @@ def _platform_role_from_source(request: Request, user: str):
     resolve_principal = getattr(store, "resolve_principal", None)
     if resolve_principal is not None:
         return resolve_principal(user).platform_role
-    resolver: PlatformRoleResolver | None = getattr(
-        request.app.state, PLATFORM_ROLE_RESOLVER_STATE_ATTR, None
-    )
+    resolver: PlatformRoleResolver | None = getattr(request.app.state, PLATFORM_ROLE_RESOLVER_STATE_ATTR, None)
     if resolver is not None:
         return resolver(user)
     raise WebAuthorizationUnavailable(
@@ -596,9 +680,7 @@ def _platform_role_from_source(request: Request, user: str):
     )
 
 
-def require_operator(
-    request: Request, session: WebSession = Depends(require_web_session)
-) -> WebSession:
+def require_operator(request: Request, session: WebSession = Depends(require_web_session)) -> WebSession:
     """Dependency for pages requiring ``platform_role = 'operator'``.
 
     Resolved per request — a revoked operator is refused on their next
@@ -620,9 +702,7 @@ def _org_store(request: Request) -> OrgStore:
     return store
 
 
-def require_org_owner(
-    request: Request, session: WebSession = Depends(require_web_session)
-) -> WebSession:
+def require_org_owner(request: Request, session: WebSession = Depends(require_web_session)) -> WebSession:
     """Dependency for pages requiring org ``role = 'owner'``.
 
     Membership is read live from the org store (a plain ``def`` dependency,
@@ -637,9 +717,7 @@ def require_org_owner(
     return session
 
 
-async def require_csrf(
-    request: Request, session: WebSession = Depends(require_web_session)
-) -> WebSession:
+async def require_csrf(request: Request, session: WebSession = Depends(require_web_session)) -> WebSession:
     """Dependency: every POST of this surface passes or it does not run.
 
     The token is read from the ``X-CSRF-Token`` header or the ``csrf_token``
@@ -675,6 +753,12 @@ async def require_csrf(
     nothing about its token.
     """
 
+    return await _csrf_checked(request, session)
+
+
+async def _csrf_checked(request: Request, session: WebSession) -> WebSession:
+    """The CSRF comparison :func:`require_csrf` and :func:`require_signout_csrf` share."""
+
     presented = request.headers.get("x-csrf-token", "")
     if not presented:
         if media_type(request) in (FORM_CONTENT_TYPE, MULTIPART_CONTENT_TYPE):
@@ -688,6 +772,16 @@ async def require_csrf(
     if not csrf_token_matches(session, presented):
         raise WebForbidden(f"missing or invalid CSRF token for user {session.user!r}")
     return session
+
+
+async def require_signout_csrf(request: Request, session: WebSession = Depends(require_signout_session)) -> WebSession:
+    """Dependency: :func:`require_csrf` for Log out, on :func:`require_signout_session`.
+
+    The token check is the same one, against the same session's secret; only
+    the session it is checked against skips the ended-session lookup.
+    """
+
+    return await _csrf_checked(request, session)
 
 
 def signin_redirect_target(root_path: str, next_path: str) -> str:

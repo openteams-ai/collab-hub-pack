@@ -41,6 +41,7 @@ STATIC='--set cogs.registry.sources[0].id=public --set cogs.registry.sources[0].
 
 # --- positive -----------------------------------------------------------------
 check "default values: only the enabled flag, no CA mount" default
+check "sharepoint defaults: the byte caps render as integers" sharepoint
 check "ci fixture: harbor + static, Secrets attached, CA mounted read-only" fixture -f "$CI_VALUES"
 check "sources with the indexer off: JSON renders, tuning vars do not" static-only $STATIC
 check "three sources: each credential attached to its own source" three-sources -f "$TESTDATA/cogs-three-sources.yaml"
@@ -57,6 +58,19 @@ check "serving on behind an HTTPRoute: explicit URL, integer limits, /v2 rule wi
 check "serving on with routeTimeout off: no /v2 rule, no timeout" serve-httproute-no-timeout $STATIC $HTTPROUTE --set cogs.serve.enabled=true --set cogs.serve.routeTimeout=false
 check "indexer on with its own resources: one Recreate replica, the API's env, the API does not sweep" indexer-resources $STATIC --set cogs.index.enabled=true --set cogs.indexer.resources.requests.memory=1Gi --set cogs.indexer.resources.limits.memory=2Gi
 check "feature flags: each entry renders as its variable" features --set features.cogs_ui=true --set features.new_thing=false
+check "account link: the API carries it, the indexer serves no pages" account-link-with-indexer $STATIC --set cogs.index.enabled=true --set web.accountPageUrl=https://billing.example.com/account
+MEMBERSHIP='--set frames.auth.orgSource=membership --set frames.auth.identityClaim=sub --set frames.postgres.url=postgresql://db.example.com/hub --set frames.auth.bearer.jwksUrl=https://id.example.com/certs --set frames.auth.bearer.issuer=https://id.example.com'
+check "membership API off by default: no settings rendered" membership-api-off $MEMBERSHIP
+check "membership API on: client ids and audience reach the API, not the indexer" membership-api $STATIC $MEMBERSHIP --set cogs.index.enabled=true --set 'frames.membershipApi.clientIds={usage-control,subscription-manager}' --set frames.membershipApi.audience=collab-hub-membership
+check "home page: its domain and links reach the API" home-page --set home.hubDomain=example.org \
+  --set home.desktopDownloadUrl=https://downloads.example.com/collab --set home.docsUrl=https://docs.example.com/collab
+check "home page with the web client: the API is told so, the indexer is not" web-client $STATIC --set cogs.index.enabled=true --set home.webClient=true
+ROOT_HOST='--namespace nebari-nexus --set api.nebariapp.enabled=true --set api.nebariapp.hostname=frames.example.org --set home.hubDomain=example.org'
+check "root host off by default: nothing routed on the root host" no-root-host $ROOT_HOST
+check "root host on: / opens the home page, the browser pages go to the API" root-host $ROOT_HOST --set home.rootHost.enabled=true
+check "root host on another app's listener: its namespace and section, and a ReferenceGrant" root-host-listener $ROOT_HOST \
+  --set home.rootHost.enabled=true --set home.rootHost.namespace=nebari-system --set home.rootHost.parentRefs[0].name=nebari-gateway \
+  --set home.rootHost.parentRefs[0].namespace=envoy-gateway-system --set home.rootHost.parentRefs[0].sectionName=tls-landing
 refused() { # <label> <needle> <helm args...>: the chart must refuse to render, naming <needle>
   local label="$1" needle="$2" out
   shift 2
@@ -69,6 +83,22 @@ refused() { # <label> <needle> <helm args...>: the chart must refuse to render, 
   fi
 }
 refused "feature flags: a non-boolean value is refused" "/features/cogs_ui" --set-string features.cogs_ui=maybe
+# The membership API (issue #270): the same preconditions make_app enforces, and the schema's shape.
+refused "membership API: refused under claims-sourced organizations" "frames.membershipApi.clientIds requires frames.auth.orgSource" --set 'frames.membershipApi.clientIds={usage-control}'
+refused "membership API: refused without a bearer JWKS URL" "requires frames.auth.bearer.jwksUrl" $MEMBERSHIP --set frames.auth.bearer.jwksUrl= --set 'frames.membershipApi.clientIds={usage-control}'
+refused "membership API: a client id with whitespace is refused" "/frames/membershipApi/clientIds/0" $MEMBERSHIP --set 'frames.membershipApi.clientIds={usage control}'
+refused "membership API: a repeated client id is refused" "/frames/membershipApi/clientIds" $MEMBERSHIP --set 'frames.membershipApi.clientIds={a,a}'
+refused "membership API: an unknown key is refused" "clientIdz" $MEMBERSHIP --set 'frames.membershipApi.clientIdz={a}'
+# The account link's coarse schema shape (docs/web-surface.md); the API's check
+# at startup is the authoritative one (api/tests/test_web_surface.py).
+refused "root host: refused without the root host's name" "home.rootHost needs home.hubDomain" \
+  --set api.nebariapp.enabled=true --set api.nebariapp.hostname=frames.example.org --set home.rootHost.enabled=true
+refused "home page: a hub domain that is not a bare host is refused" "/home/hubDomain" --set home.hubDomain=https://example.org
+refused "home page: a javascript: docs link is refused" "/home/docsUrl" --set home.docsUrl='javascript:alert(1)'
+refused "account link: plain http to a remote host is refused" "/web/accountPageUrl" --set web.accountPageUrl=http://billing.example.com/account
+refused "account link: credentials are refused" "/web/accountPageUrl" --set web.accountPageUrl=https://user:pw@billing.example.com/
+refused "account link: javascript: is refused" "/web/accountPageUrl" --set web.accountPageUrl='javascript:alert(1)'
+refused "account link: a bare path is refused" "/web/accountPageUrl" --set web.accountPageUrl=/account
 
 # The run controller beside the API (runs.controller): off by default, a second container when on.
 check "run controller off: one container, no Cog packages for the API" no-run-controller
@@ -81,8 +111,27 @@ if [ "$(checksum)" != "$(checksum --set-string runs.controller.models='[models.o
 else
   fail "run controller: a new models block changes the pod template" "the checksum did not change"
 fi
-check "run controller remote: a Deployment of its own with the only workload Role, the API with none" \
-  run-controller-remote -f "$TESTDATA/run-controller-remote.yaml"
+# Workers in a namespace of their own (issue #253): the Role there, nothing in the release namespace.
+check "run controller remote: a Deployment of its own with the only workload Role, in the workers' namespace, the API with none" \
+  run-controller-remote -f "$TESTDATA/run-controller-remote.yaml" --namespace hub
+check "run controller remote: a workers' namespace that exists is used, not made" \
+  run-controller-remote-existing-namespace -f "$TESTDATA/run-controller-remote.yaml" --namespace hub \
+  --set runs.controller.workerNamespace.name=cog-workers --set runs.controller.workerNamespace.create=false
+refused "run controller remote: the release namespace as the workers' is refused" "namespace of their own" \
+  -f "$TESTDATA/run-controller-remote.yaml" --namespace hub --set runs.controller.workerNamespace.name=hub
+refused "run controller remote: a workers' namespace that is no DNS label is refused" "workerNamespace" \
+  -f "$TESTDATA/run-controller-remote.yaml" --set runs.controller.workerNamespace.name=Cog_Workers
+check "run controller remote: the artifact cache claim and the registry credential reach the controller" \
+  run-controller-remote-artifacts -f "$TESTDATA/run-controller-remote-artifacts.yaml"
+# The worker a remote controller makes: from the chart's rendered controller, the Deployment the executor
+# would make for an installed Cog pulls its artifact at a pinned digest in an init container.
+# Needs PyYAML and httpx (the execution package's one dependency) on python3.
+if helm_render="$($HELM template t "$CHART" -f "$TESTDATA/run-controller-remote-artifacts.yaml")" \
+    && printf '%s' "$helm_render" | PYTHONPATH="$ROOT/execution/src" python3 "$ROOT/scripts/worker_pod_render_check.py"; then
+  pass "run controller remote: a worker pod pulls its Cog's artifact by digest in an init container"
+else
+  fail "run controller remote: a worker pod pulls its Cog's artifact by digest in an init container" "see above"
+fi
 refused "run controller: refused without the hub's database" "needs frames.postgres" --set runs.controller.enabled=true
 # Frames on S3, so the chart's own storage rules allow more than one API pod and it is this rule that refuses.
 SHARED_FRAMES='--set frames.storage.backend=s3 --set frames.s3.bucket=frames --set frames.activeState.backend=postgres'

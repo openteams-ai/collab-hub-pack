@@ -2,19 +2,25 @@
 
 Design decisions, stated once:
 
-* **Stateless and signed, not a server-side session table.** The cookie's
-  payload is JSON, HMAC-SHA256 signed with the deployment's
-  ``web.session_secret``, so any replica can verify it with no shared store
-  and no schema change (the ``collab_`` migrations are another issue's merge
-  hot spot). The trade this buys is documented rather than hidden: the server
-  cannot revoke an individual session before it expires — sign-out deletes
-  the browser's copy, and a copy captured before sign-out keeps verifying
-  until ``exp``. That is acceptable *here* because the cookie asserts only
-  identity: every authorization decision (operator, org owner) is re-resolved
-  from the server's own stores on each request (``web.authz``), so revoking a
-  role locks the holder out immediately, valid session or not. The absolute
-  lifetime is deliberately short (``web.session_lifetime_seconds``, default
-  eight hours) and there is no sliding renewal.
+* **Signed, not a server-side session table.** The cookie's payload is JSON,
+  HMAC-SHA256 signed with the deployment's ``web.session_secret``, so any
+  replica can verify it with no per-session row. Every authorization decision
+  (operator, org owner) is re-resolved from the server's own stores on each
+  request (``web.authz``), so revoking a role locks the holder out
+  immediately, valid session or not. The absolute lifetime is deliberately
+  short (``web.session_lifetime_seconds``, default eight hours) and there is
+  no sliding renewal.
+
+* **Ended with the realm session.** The payload carries ``sid``, the Keycloak
+  (realm) session the sign-in belonged to, taken from the verified ID token;
+  sign-in refuses a token without one. When that realm session ends, wherever
+  it ends (this surface's Log out, the Billing page's, an admin ending that session in Keycloak),
+  Keycloak's back-channel logout names the ``sid`` and the surface records it
+  in ``web.ended_sessions``, which every replica reads. A cookie whose ``sid``
+  has ended is no session at all, copies captured before the logout included
+  (openteams-ai/subscription-manager-pack#79). That check is not in this codec: the codec only
+  verifies, and :func:`~.authz.get_web_session` is the one place that decides
+  "a live session".
 
 * **The CSRF secret lives inside the session payload.** The cookie is
   HttpOnly, so page script (and any injected script) cannot read it; pages
@@ -43,7 +49,7 @@ import base64
 import hmac
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 
 from fastapi import Response
@@ -51,7 +57,9 @@ from fastapi import Response
 SESSION_COOKIE = "__Host-nexus_web_session"
 TRANSIENT_COOKIE = "__Host-nexus_web_oidc"
 
-SESSION_PURPOSE = "nexus-web-session-v1"
+SESSION_PURPOSE = "nexus-web-session-v2"
+"""v2 added ``sid`` (openteams-ai/subscription-manager-pack#79). A v1 cookie names no realm session a logout
+could end, so it no longer verifies and its holder signs in once more."""
 TRANSIENT_PURPOSE = "nexus-web-oidc-v1"
 
 TRANSIENT_LIFETIME_SECONDS = 600
@@ -68,6 +76,11 @@ CLOCK_SKEW_SECONDS = 60
 MIN_SESSION_SECRET_LENGTH = 32
 """The signing secret must carry real entropy; a short one is refused at
 startup rather than silently signing weakly (see ``config.WebConfig``)."""
+
+MAX_SESSION_COOKIE_BYTES = 4096
+"""The largest ``name=value`` a browser is relied on to keep (RFC 6265 §6.1's
+minimum). Above it a browser drops the cookie without saying so, and the
+sign-in it carried never sticks."""
 
 VERIFIED_CLAIM_MAX_AGE_SECONDS = 300
 """How old the session's ``email``/``email_verified`` assertion may be when it
@@ -160,6 +173,13 @@ class WebSession:
     csrf: str
     issued_at: int
     expires_at: int
+    sid: str
+    """The realm (Keycloak SSO) session this sign-in belonged to: the ID token's ``sid``.
+
+    A back-channel logout names it when the realm session ends, and from then
+    on this session is no session (``web.ended_sessions``). Never used for
+    identity or authorization.
+    """
     email_verified: bool = False
     """Whether the IdP asserted this session's ``email`` is verified.
 
@@ -178,6 +198,23 @@ class WebSession:
     field existed decodes to — fail-closed, and the invitee is told to verify
     their address rather than being let through on a claim nobody made.
     """
+    id_token: str | None = None
+    """The ID token this session was minted from, kept only for sign-out (#335).
+
+    Sign-out hands the browser to the realm's RP-initiated logout, and
+    Keycloak ends the realm session without a confirmation screen only when
+    it is shown the ID token it issued (``id_token_hint``). Without that, the
+    person's "Log out" clears this cookie and leaves the realm session alive,
+    and the next "Log in" signs them straight back in with no password.
+
+    Nothing reads it for identity or authorization: the token was verified at
+    sign-in and the claims that matter were copied out then. The cookie is
+    signed, not encrypted, so this adds nothing a holder of the cookie could
+    not already read (name and email are in it too), and the cookie is
+    HttpOnly. ``None`` for a cookie minted before this field existed; that
+    sign-out still reaches the realm, by ``client_id``, and Keycloak asks the
+    person to confirm.
+    """
 
 
 class SessionCodec:
@@ -190,9 +227,7 @@ class SessionCodec:
 
     def __init__(self, secret: str) -> None:
         if len(secret) < MIN_SESSION_SECRET_LENGTH:
-            raise ValueError(
-                f"web session secret must be at least {MIN_SESSION_SECRET_LENGTH} characters"
-            )
+            raise ValueError(f"web session secret must be at least {MIN_SESSION_SECRET_LENGTH} characters")
         self._key = sha256(secret.encode()).digest()
 
     def _signature(self, purpose: str, payload: bytes) -> bytes:
@@ -240,13 +275,30 @@ class SessionCodec:
     # --- session cookie ----------------------------------------------------
 
     def encode_session(self, session: WebSession) -> str:
+        """The session cookie's value, always small enough for a browser to keep.
+
+        The ID token is the only field that can push it past
+        :data:`MAX_SESSION_COOKIE_BYTES` (a long ``groups`` claim, say). It is
+        a sign-out convenience, so it is what gets dropped: the session that
+        carried it still signs the person in, and its sign-out falls back to
+        ``client_id`` and the realm's confirmation screen.
+        """
+
+        value = self._encode_session(session)
+        if session.id_token and len(SESSION_COOKIE) + 1 + len(value) > MAX_SESSION_COOKIE_BYTES:
+            value = self._encode_session(replace(session, id_token=None))
+        return value
+
+    def _encode_session(self, session: WebSession) -> str:
         return self.encode(
             SESSION_PURPOSE,
             {
                 "sub": session.user,
+                "sid": session.sid,
                 "name": session.name,
                 "email": session.email,
                 "email_verified": session.email_verified,
+                "idt": session.id_token,
                 "csrf": session.csrf,
                 "iat": session.issued_at,
                 "exp": session.expires_at,
@@ -259,10 +311,12 @@ class SessionCodec:
             return None
         user = data.get("sub")
         csrf = data.get("csrf")
-        if not isinstance(user, str) or not user or not isinstance(csrf, str) or not csrf:
+        sid = data.get("sid")
+        if not all(isinstance(field, str) and field for field in (user, csrf, sid)):
             return None
         name = data.get("name")
         email = data.get("email")
+        id_token = data.get("idt")
         return WebSession(
             user=user,
             name=name if isinstance(name, str) else None,
@@ -270,11 +324,13 @@ class SessionCodec:
             csrf=csrf,
             issued_at=data["iat"],
             expires_at=data["exp"],
+            sid=sid,
             # `is True`, not truthiness, and for the same reason the claims
             # reader does it (frames.auth.display_identity_from_claims): the
             # string "false" is truthy, and a payload shape this decoder did
             # not mint must not be able to assert verification by accident.
             email_verified=data.get("email_verified") is True,
+            id_token=id_token if isinstance(id_token, str) and id_token else None,
         )
 
 

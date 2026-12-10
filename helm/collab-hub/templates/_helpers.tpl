@@ -37,6 +37,13 @@ app.kubernetes.io/instance: {{ .top.Release.Name }}
 app.kubernetes.io/component: {{ .component }}
 {{- end -}}
 
+{{- /* At the remote location, the namespace of the workers' own (issue #253): where the run controller makes each
+worker and where its Role is. Named by runs.controller.workerNamespace.name, or the release namespace with
+`-workers` on it. */ -}}
+{{- define "collab-hub.worker-namespace" -}}
+{{- default (printf "%s-workers" .Release.Namespace | trunc 63 | trimSuffix "-") .Values.runs.controller.workerNamespace.name -}}
+{{- end -}}
+
 {{- define "collab-hub.frames-storage-claim" -}}
 {{- if .Values.frames.storage.persistence.existingClaim -}}
 {{- .Values.frames.storage.persistence.existingClaim -}}
@@ -483,6 +490,24 @@ include with nindent.
   value: {{ .Values.connectors.notion.notionVersion | quote }}
 - name: COLLAB_HUB_API__CONNECTORS__NOTION__REQUEST_TIMEOUT_SECONDS
   value: {{ .Values.connectors.notion.requestTimeoutSeconds | quote }}
+- name: COLLAB_HUB_API__CONNECTORS__SHAREPOINT__BROKER_TOKEN_URL
+  value: {{ .Values.connectors.sharepoint.brokerTokenUrl | quote }}
+- name: COLLAB_HUB_API__CONNECTORS__SHAREPOINT__API_BASE_URL
+  value: {{ .Values.connectors.sharepoint.apiBaseUrl | quote }}
+- name: COLLAB_HUB_API__CONNECTORS__SHAREPOINT__REQUEST_TIMEOUT_SECONDS
+  value: {{ .Values.connectors.sharepoint.requestTimeoutSeconds | quote }}
+- name: COLLAB_HUB_API__CONNECTORS__SHAREPOINT__DOWNLOAD_TIMEOUT_SECONDS
+  value: {{ .Values.connectors.sharepoint.downloadTimeoutSeconds | quote }}
+- name: COLLAB_HUB_API__CONNECTORS__SHAREPOINT__MAX_DOWNLOAD_BYTES
+  value: {{ .Values.connectors.sharepoint.maxDownloadBytes | int64 | quote }}
+- name: COLLAB_HUB_API__CONNECTORS__SHAREPOINT__EXTRACTION_TIMEOUT_SECONDS
+  value: {{ .Values.connectors.sharepoint.extractionTimeoutSeconds | quote }}
+- name: COLLAB_HUB_API__CONNECTORS__SHAREPOINT__EXTRACTION_MEMORY_LIMIT_BYTES
+  value: {{ .Values.connectors.sharepoint.extractionMemoryLimitBytes | int64 | quote }}
+- name: COLLAB_HUB_API__CONNECTORS__SHAREPOINT__EXTRACTION_WAIT_SECONDS
+  value: {{ .Values.connectors.sharepoint.extractionWaitSeconds | quote }}
+- name: COLLAB_HUB_API__CONNECTORS__SHAREPOINT__INCLUDE_PERSONAL_ONEDRIVE
+  value: {{ .Values.connectors.sharepoint.includePersonalOnedrive | quote }}
 {{- with .Values.frames.auth.idToken.jwksUrl }}
 - name: FRAMES_IDTOKEN_JWKS_URL
   value: {{ . | quote }}
@@ -633,6 +658,23 @@ include with nindent.
       name: {{ .Values.frames.serviceAccess.keycloak.existingSecret | quote }}
       key: {{ .Values.frames.serviceAccess.keycloak.clientSecretKey | quote }}
 {{- end }}
+{{- if not $indexer }}
+{{- with (dig "membershipApi" "clientIds" list (.Values.frames | default dict)) }}
+{{- /*
+  The membership API for add-on services (issue #270), on the API
+  replicas only: the indexer serves no requests. Rendered only when an
+  add-on is named: the default mounts nothing and must render nothing,
+  so an upgrade leaves an existing deployment unchanged. toJson because
+  pydantic-settings reads a list from the environment as JSON.
+*/}}
+- name: COLLAB_HUB_API__FRAMES__MEMBERSHIP_API__CLIENT_IDS
+  value: {{ . | toJson | quote }}
+{{- with (dig "membershipApi" "audience" "" ($top.Values.frames | default dict)) }}
+- name: COLLAB_HUB_API__FRAMES__MEMBERSHIP_API__AUDIENCE
+  value: {{ . | quote }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- if .Values.userDirectory.enabled }}
 - name: COLLAB_HUB_API__USER_DIRECTORY__ENABLED
   value: {{ .Values.userDirectory.enabled | quote }}
@@ -717,6 +759,12 @@ indexer carries too: a publish source needs it, and a sweep reads it.) */}}
 - name: COLLAB_HUB_API__COGS__PUBLISH__MAX_PENDING_REPOSITORIES
   value: {{ .Values.cogs.publish.maxPendingRepositories | int64 | quote }}
 {{- end }}
+{{- /* Who may install on a hub without roles (issue #105). Rendered only
+when someone is named: the default, nobody, needs no variable. */}}
+{{- with .Values.cogs.install.allowedUsers }}
+- name: COLLAB_HUB_API__COGS__INSTALL__ALLOWED_USERS
+  value: {{ toJson . | quote }}
+{{- end }}
 {{- end }}
 {{- if .Values.cogs.registry.sources }}
 - name: COLLAB_HUB_API__COGS__REGISTRY_SOURCES
@@ -744,6 +792,29 @@ indexer carries too: a publish source needs it, and a sweep reads it.) */}}
       name: {{ . | quote }}
       key: {{ $webhook.secretKey | default "secret" | quote }}
 {{- end }}
+{{- end }}
+{{- end }}
+{{- if not $indexer }}
+{{- /* The browser surface renders only on the API; the indexer serves no pages. */}}
+{{- with .Values.web.accountPageUrl }}
+- name: COLLAB_HUB_API__WEB__ACCOUNT_PAGE_URL
+  value: {{ . | quote }}
+{{- end }}
+{{- with .Values.home.hubDomain }}
+- name: COLLAB_HUB_API__WEB__HUB_DOMAIN
+  value: {{ . | quote }}
+{{- end }}
+{{- if .Values.home.webClient }}
+- name: COLLAB_HUB_API__WEB__WEB_CLIENT
+  value: "true"
+{{- end }}
+{{- with .Values.home.desktopDownloadUrl }}
+- name: COLLAB_HUB_API__WEB__DESKTOP_DOWNLOAD_URL
+  value: {{ . | quote }}
+{{- end }}
+{{- with .Values.home.docsUrl }}
+- name: COLLAB_HUB_API__WEB__DOCS_URL
+  value: {{ . | quote }}
 {{- end }}
 {{- end }}
 {{- range $name, $on := .Values.features }}

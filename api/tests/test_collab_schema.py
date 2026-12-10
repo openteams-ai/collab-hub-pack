@@ -46,6 +46,8 @@ from collab_hub_api.frames.collab_schema import (  # noqa: E402
 )
 
 COLLAB_TABLES = (
+    "collab_web_ended_sessions",
+    "collab_claims",
     "collab_track_runs",
     "collab_connector_state",
     "collab_cog_registry_tokens",
@@ -56,6 +58,8 @@ COLLAB_TABLES = (
     "collab_cog_publication_attempts",
     "collab_cog_upload_sessions",
     "collab_cog_artifacts",
+    "collab_cog_installs",
+    "collab_cog_install_events",
     "collab_service_access_grants",
     "collab_provisioned_accounts",
     "collab_invitations",
@@ -459,7 +463,31 @@ def test_migration_creates_the_cog_publishing_schema():
         "org_id text",
     ):
         assert name not in earlier, name
-    assert LATEST_COLLAB_SCHEMA_VERSION == 16
+    assert LATEST_COLLAB_SCHEMA_VERSION == 19
+
+
+def test_migration_creates_the_install_tables():
+    server = FakeServer()
+
+    run_collab_schema_migrations(FakeDatabase(server))
+
+    (installs,) = server.ddl_for("collab_cog_installs")
+    # One row per install (issue #105): its pinned reference and digest, the state its machine reached, the
+    # binding its own resolve produced, and the step that failed when one did.
+    assert "id text PRIMARY KEY" in installs and "reference text NOT NULL" in installs
+    assert "state text NOT NULL" in installs and "binding jsonb," in installs
+    assert "failed_step text," in installs and "uninstall_requested_by text," in installs
+    (events,) = server.ddl_for("collab_cog_install_events")
+    assert "install_id text NOT NULL" in events and "payload jsonb NOT NULL DEFAULT '{}'::jsonb" in events
+    statements = dict(COLLAB_SCHEMA_MIGRATIONS)[19]
+    assert "collab_cog_installs_one_live" in " ".join(statements)  # one live install of a digest per organization
+    assert not any("ALTER" in statement or "DROP" in statement for statement in statements)
+    # Appended as version 19: nothing earlier mentions any of it.
+    earlier = " ".join(
+        statement for version, statements in COLLAB_SCHEMA_MIGRATIONS if version < 19 for statement in statements
+    )
+    for name in ("collab_cog_installs", "collab_cog_install_events", "collab_cog_install_event_sequence"):
+        assert name not in earlier, name
 
 
 def test_migration_creates_the_source_activity_table():
@@ -478,6 +506,49 @@ def test_migration_creates_the_source_activity_table():
         statement for version, statements in COLLAB_SCHEMA_MIGRATIONS if version < 16 for statement in statements
     )
     assert "collab_cog_source_activity" not in earlier
+
+
+def test_migration_creates_the_claims_table():
+    server = FakeServer()
+
+    run_collab_schema_migrations(FakeDatabase(server))
+
+    (claims,) = server.ddl_for("collab_claims")
+    # One row per step attempt's idempotency key, scoped to its run (issue #104).
+    assert "PRIMARY KEY (run_id, key)" in claims and "state text NOT NULL" in claims
+    assert "worker text," in claims and "envelope jsonb," in claims
+    assert "reserved_at timestamptz NOT NULL" in claims and "updated_at timestamptz NOT NULL" in claims
+    assert "CREATE INDEX IF NOT EXISTS collab_claims_updated ON collab_claims (updated_at)" in " ".join(
+        server.statements
+    )
+    # Appended as version 17: nothing earlier mentions it, and it alters nothing that exists.
+    statements = dict(COLLAB_SCHEMA_MIGRATIONS)[17]
+    assert all("ALTER" not in statement and "DROP" not in statement for statement in statements)
+    earlier = " ".join(
+        statement for version, statements in COLLAB_SCHEMA_MIGRATIONS if version < 17 for statement in statements
+    )
+    assert "collab_claims" not in earlier
+
+
+def test_migration_creates_the_ended_web_sessions_table():
+    server = FakeServer()
+
+    run_collab_schema_migrations(FakeDatabase(server))
+
+    (ended,) = server.ddl_for("collab_web_ended_sessions")
+    # One row per ended realm session (openteams-ai/subscription-manager-pack#79), pruned by age.
+    assert "sid text PRIMARY KEY" in ended and "ended_at timestamptz NOT NULL" in ended
+    assert (
+        "CREATE INDEX IF NOT EXISTS collab_web_ended_sessions_ended_at ON collab_web_ended_sessions (ended_at)"
+        in " ".join(server.statements)
+    )
+    # Appended as version 18: nothing earlier mentions it, and it alters nothing that exists.
+    statements = dict(COLLAB_SCHEMA_MIGRATIONS)[18]
+    assert all("ALTER" not in statement and "DROP" not in statement for statement in statements)
+    earlier = " ".join(
+        statement for version, statements in COLLAB_SCHEMA_MIGRATIONS if version < 18 for statement in statements
+    )
+    assert "collab_web_ended_sessions" not in earlier
 
 
 def test_rerunning_the_migration_applies_nothing():
@@ -526,6 +597,9 @@ PINNED_CHECKSUMS = {
     14: "c3ceed5775cd624aabf1b9b9ac90aa23f8909cf93777f90836c7a263f72a2494",
     15: "94c87d3dc97dfc138ea1ee78bdb067ba114163995f4ef27d44398a930690d84d",
     16: "b2140ce96b42c4e7e9daabbac44b8ee6828d3ce9b39cccd37ca7f818747ca33f",
+    17: "b128d44c95c0c2719207bd1bdd880bd3dcce3777663ced40a1c58767b31929c4",
+    18: "26d2060c0a71dadd374677fa80dd04cddc223528ab095914cd6c80ec1e3cfeb1",
+    19: "7b58a1999dbbe5c7828a6e9dce8a33aa7e9cfede23b0a5e6672a31a3c179d8aa",
 }
 
 
@@ -783,6 +857,7 @@ def clean_database():
         with database.connection() as conn:
             for table in COLLAB_TABLES:
                 conn.execute(f"DROP TABLE IF EXISTS {table} CASCADE")
+            conn.execute("DROP SEQUENCE IF EXISTS collab_cog_install_event_sequence")
 
     database = _database()
     try:

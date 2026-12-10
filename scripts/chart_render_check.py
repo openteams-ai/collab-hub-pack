@@ -32,6 +32,14 @@ INDEX_VARS = (
     "COLLAB_HUB_API__COGS__INDEX__RUN_ON_STARTUP",
     "COLLAB_HUB_API__COGS__INDEX__REMOVED_SOURCE_RETENTION_HOURS",
 )
+# The browser pages' settings render on the API only; the indexer serves no pages.
+WEB_PAGE_VARS = (
+    "COLLAB_HUB_API__WEB__ACCOUNT_PAGE_URL",
+    "COLLAB_HUB_API__WEB__HUB_DOMAIN",
+    "COLLAB_HUB_API__WEB__DESKTOP_DOWNLOAD_URL",
+    "COLLAB_HUB_API__WEB__DOCS_URL",
+    "COLLAB_HUB_API__WEB__WEB_CLIENT",
+)
 
 
 class Workload:
@@ -53,6 +61,14 @@ class Workload:
         return self.env[name]["value"]
 
 
+def secret_ref(env: dict, name: str, secret: str, key: str) -> None:
+    entry = env.get(name)
+    assert entry is not None, f"{name} not rendered"
+    assert "value" not in entry, f"{name} rendered as a literal value"
+    ref = entry["valueFrom"]["secretKeyRef"]
+    assert ref == {"name": secret, "key": key}, f"{name} -> {ref}, expected {secret}/{key}"
+
+
 class Rendered:
     """The release: the API Deployment (always), the indexer Deployment (when indexing is on), the Services."""
 
@@ -61,10 +77,13 @@ class Rendered:
         deployments = {d["metadata"]["labels"][COMPONENT_LABEL]: d for d in docs if d.get("kind") == "Deployment"}
         assert set(deployments) <= {"api", "indexer", "run-controller"}, sorted(deployments)
         self.api = Workload(deployments["api"])
+        self.release_namespace = deployments["api"]["metadata"]["namespace"]
         self.indexer = Workload(deployments["indexer"]) if "indexer" in deployments else None
         self.controller = Workload(deployments["run-controller"]) if "run-controller" in deployments else None
         self.roles = {d["metadata"]["name"]: d for d in docs if d.get("kind") == "Role"}
         self.bindings = [d for d in docs if d.get("kind") == "RoleBinding"]
+        self.cluster_grants = [d for d in docs if d.get("kind") in ("ClusterRole", "ClusterRoleBinding")]
+        self.namespaces = {d["metadata"]["name"]: d for d in docs if d.get("kind") == "Namespace"}
         self.service_accounts = {d["metadata"]["name"]: d for d in docs if d.get("kind") == "ServiceAccount"}
         self.services = [d for d in docs if d.get("kind") == "Service"]
         self.configmaps = {d["metadata"]["name"]: d for d in docs if d.get("kind") == "ConfigMap"}
@@ -109,7 +128,7 @@ class Rendered:
         assert indexer.pod["serviceAccountName"] == api.pod["serviceAccountName"]
         assert indexer.pod.get("securityContext") == api.pod.get("securityContext")
         assert indexer.container.get("securityContext") == api.container.get("securityContext")
-        api_env = {name: entry for name, entry in api.env.items() if name not in INDEX_VARS}
+        api_env = {name: entry for name, entry in api.env.items() if name not in INDEX_VARS + WEB_PAGE_VARS}
         indexer_env = {name: entry for name, entry in indexer.env.items() if name not in INDEX_VARS}
         assert indexer_env == api_env, "the indexer's environment differs from the API's beyond the index switch"
         # Nothing routes to it: its component label is its own, and no
@@ -128,11 +147,7 @@ class Rendered:
         return self.env[name]["value"]
 
     def secret_ref(self, name: str, secret: str, key: str) -> None:
-        entry = self.env.get(name)
-        assert entry is not None, f"{name} not rendered"
-        assert "value" not in entry, f"{name} rendered as a literal value"
-        ref = entry["valueFrom"]["secretKeyRef"]
-        assert ref == {"name": secret, "key": key}, f"{name} -> {ref}, expected {secret}/{key}"
+        secret_ref(self.env, name, secret, key)
 
     def credentials_attached(self, source_id: str, secret: str, *, username_key="username", password_key="password"):
         source = self.sources[source_id]
@@ -250,6 +265,17 @@ def case_features(r: Rendered) -> None:
     }, flags
 
 
+def case_sharepoint(r: Rendered) -> None:
+    # values.yaml numbers reach templates as floats: without `| int64` the caps
+    # render as 2.62144e+07, which the API's config refuses at startup.
+    for name, want in (
+        ("COLLAB_HUB_API__CONNECTORS__SHAREPOINT__MAX_DOWNLOAD_BYTES", "26214400"),
+        ("COLLAB_HUB_API__CONNECTORS__SHAREPOINT__EXTRACTION_MEMORY_LIMIT_BYTES", "268435456"),
+    ):
+        value = r.value(name)
+        assert value == want, f"{name}: {value}"
+
+
 SERVE_PREFIX = "COLLAB_HUB_API__COGS__SERVE__"
 
 
@@ -271,6 +297,126 @@ def case_publish_with_indexer(r: Rendered) -> None:
     }, publish
     assert r.indexer is not None
     assert not [n for n in r.indexer.env if n.startswith("COLLAB_HUB_API__COGS__PUBLISH__")], sorted(r.indexer.env)
+
+
+def case_account_link_with_indexer(r: Rendered) -> None:
+    # The account link (issue #275) is a page footer, and only the API serves
+    # pages: the API replicas carry it, the indexer carries nothing.
+    name = "COLLAB_HUB_API__WEB__ACCOUNT_PAGE_URL"
+    assert r.value(name) == "https://billing.example.com/account", r.value(name)
+    assert r.indexer is not None
+    assert name not in r.indexer.env, sorted(r.indexer.env)
+
+
+MEMBERSHIP_API_PREFIX = "COLLAB_HUB_API__FRAMES__MEMBERSHIP_API__"
+
+
+def case_membership_api(r: Rendered) -> None:
+    # The membership API for add-on services (issue #270): the client ids as
+    # JSON and the audience reach the API replicas; the indexer serves no
+    # requests and carries neither.
+    settings = {n: r.value(n) for n in r.env if n.startswith(MEMBERSHIP_API_PREFIX)}
+    assert settings == {
+        MEMBERSHIP_API_PREFIX + "CLIENT_IDS": '["usage-control","subscription-manager"]',
+        MEMBERSHIP_API_PREFIX + "AUDIENCE": "collab-hub-membership",
+    }, settings
+    assert r.indexer is not None
+    assert not [n for n in r.indexer.env if n.startswith(MEMBERSHIP_API_PREFIX)], sorted(r.indexer.env)
+
+
+def case_membership_api_off(r: Rendered) -> None:
+    # Off by default: nothing rendered, so an upgrade changes nothing.
+    assert not [n for n in r.env if n.startswith(MEMBERSHIP_API_PREFIX)], sorted(r.env)
+
+
+def case_home_page(r: Rendered) -> None:
+    # The home page's links: the domain and the two named links reach the API
+    # replicas as the settings the API reads.
+    assert r.value("COLLAB_HUB_API__WEB__HUB_DOMAIN") == "example.org"
+    assert r.value("COLLAB_HUB_API__WEB__DESKTOP_DOWNLOAD_URL") == "https://downloads.example.com/collab"
+    assert r.value("COLLAB_HUB_API__WEB__DOCS_URL") == "https://docs.example.com/collab"
+    # No web client unless a hub says it runs one (issue #332): nothing renders.
+    assert "COLLAB_HUB_API__WEB__WEB_CLIENT" not in r.env, sorted(r.env)
+
+
+def case_web_client(r: Rendered) -> None:
+    # A hub that runs the web client tells the API so, which then links to it.
+    assert r.value("COLLAB_HUB_API__WEB__WEB_CLIENT") == "true"
+    assert r.indexer is not None
+    assert "COLLAB_HUB_API__WEB__WEB_CLIENT" not in r.indexer.env, sorted(r.indexer.env)
+
+
+GATEWAY_REF = {"group": "gateway.networking.k8s.io", "kind": "Gateway"}
+WEB_PREFIXES = ("/web", "/invite", "/admin")
+
+
+def root_host_rules(backend: dict) -> list:
+    """The root host's rules: "/" opens the home page on the same host, and
+    the browser pages' prefixes go to the API. Nothing else is routed there,
+    so /v1 and /mcp stay on the API's own host."""
+
+    return [
+        {
+            "matches": [{"path": {"type": "Exact", "value": "/"}}],
+            "filters": [
+                {
+                    "type": "RequestRedirect",
+                    "requestRedirect": {
+                        "path": {"type": "ReplaceFullPath", "replaceFullPath": "/web/home"},
+                        "statusCode": 302,
+                    },
+                }
+            ],
+        },
+        {
+            "matches": [{"path": {"type": "PathPrefix", "value": prefix}} for prefix in WEB_PREFIXES],
+            "backendRefs": [backend],
+        },
+    ]
+
+
+def case_root_host(r: Rendered) -> None:
+    # The hub's pages on the root host, from a route in the release namespace:
+    # the API Service is reached directly and no ReferenceGrant is needed.
+    routes = [d for d in r.docs if d.get("kind") == "HTTPRoute"]
+    assert len(routes) == 1, routes
+    route = routes[0]
+    assert route["metadata"]["namespace"] == "nebari-nexus", route["metadata"]
+    spec = route["spec"]
+    assert spec["hostnames"] == ["example.org"], spec["hostnames"]
+    # group and kind are written out: the API server fills them in anyway, and
+    # leaving them to it makes ArgoCD report the route as drifted forever.
+    assert spec["parentRefs"] == [
+        {**GATEWAY_REF, "name": "nebari-gateway", "namespace": "envoy-gateway-system"}
+    ], spec["parentRefs"]
+    api = {"group": "", "kind": "Service", "name": "t-collab-hub-api", "port": 80, "weight": 1}
+    assert spec["rules"] == root_host_rules(api), spec["rules"]
+    assert kind(r, "ReferenceGrant") is None
+
+
+def case_root_host_listener(r: Rendered) -> None:
+    # On a cluster where another app owns a listener for the root host (the
+    # Nebari operator gives nebari-landing one, open to its namespace only),
+    # the route is created in that namespace, attaches to that listener, and
+    # reaches the API across namespaces through a ReferenceGrant beside it.
+    route = kind(r, "HTTPRoute")
+    assert route["metadata"]["namespace"] == "nebari-system", route["metadata"]
+    assert route["spec"]["parentRefs"] == [
+        {**GATEWAY_REF, "name": "nebari-gateway", "namespace": "envoy-gateway-system", "sectionName": "tls-landing"}
+    ], route["spec"]["parentRefs"]
+    api = {"group": "", "kind": "Service", "name": "t-collab-hub-api", "namespace": "nebari-nexus", "port": 80, "weight": 1}
+    assert route["spec"]["rules"] == root_host_rules(api), route["spec"]["rules"]
+    grant = kind(r, "ReferenceGrant")
+    assert grant is not None, "a cross-namespace backend needs a ReferenceGrant"
+    assert grant["metadata"]["namespace"] == "nebari-nexus", grant["metadata"]
+    assert grant["spec"] == {
+        "from": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "namespace": "nebari-system"}],
+        "to": [{"group": "", "kind": "Service", "name": "t-collab-hub-api"}],
+    }, grant["spec"]
+
+
+def case_no_root_host(r: Rendered) -> None:
+    assert kind(r, "HTTPRoute") is None
 
 
 def case_serve_with_indexer(r: Rendered) -> None:
@@ -372,6 +518,8 @@ def case_run_controller(r: Rendered) -> None:
     assert env["COLLAB_CONTROLLER_ID"]["value"] == "hub" and env["COLLAB_CONTROLLER_WAIT"]["value"] == "600"
     assert env["COLLAB_CONTROLLER_MODELS"]["value"] == "/etc/collab-hub/runs/models.toml"
     assert env["COLLAB_CONTROLLER_WORKER_START_TIMEOUT"]["value"] == "900"
+    # Each worker claims against the API in this pod, with its run token.
+    assert env["COLLAB_CONTROLLER_HUB_URL"]["value"] == "http://127.0.0.1:8000"
     # The pod rolls when its models block changes: the controller reads it once, at start.
     assert re.fullmatch(r"[0-9a-f]{64}", r.annotations.get("checksum/run-models", "")), r.annotations
     # No AWS web identity in the container Cogs run in.
@@ -400,9 +548,10 @@ def case_no_run_controller(r: Rendered) -> None:
 
 
 def case_run_controller_remote(r: Rendered) -> None:
-    # The API pod runs the API alone, told where its Cogs and their workers are; it may create nothing.
+    # The API pod runs the API alone, told where its runs' workers are; it may create nothing. It is given no
+    # package directory: at the remote location a run names a Cog installed by digest, not a package of the image.
+    assert "COLLAB_HUB_API__RUNS__PACKAGES" not in r.env
     assert sorted(r.containers) == ["api"], sorted(r.containers)
-    assert r.value("COLLAB_HUB_API__RUNS__PACKAGES") == "/opt/collab-hub/cogs"
     assert r.value("COLLAB_HUB_API__RUNS__LOCATION") == "remote"
     assert r.api.spec["replicas"] == 2  # more than one API pod is fine: the controller is not in it
     api_sa = r.api.pod["serviceAccountName"]
@@ -415,17 +564,17 @@ def case_run_controller_remote(r: Rendered) -> None:
     assert controller.container["image"] == r.api.container["image"]
     assert controller.value("COLLAB_CONTROLLER_LOCATION") == "remote"
     assert controller.value("COLLAB_CONTROLLER_IMAGE") == r.api.container["image"]
-    assert controller.value("COLLAB_CONTROLLER_ID") == "hub" and controller.value("COLLAB_CONTROLLER_NAMESPACE")
+    assert controller.value("COLLAB_CONTROLLER_ID") == "hub"
     assert controller.env["COLLAB_CONTROLLER_TRACK"]["valueFrom"]["secretKeyRef"] == {"name": "hub-db", "key": "url"}
     assert controller.value("COLLAB_CONTROLLER_MODELS") == "/etc/collab-hub/runs/models.toml"
-    allow = json.loads(controller.value("COLLAB_CONTROLLER_ALLOW_INGRESS_FROM"))
-    assert allow == controller.selector, (allow, controller.selector)  # only the controller's pods reach a worker
+    # Each worker pod claims against the API's Service, inside the cluster, with its run token.
+    assert re.fullmatch(r"http://[a-z0-9-]+\.[a-z0-9-]+\.svc:80", controller.value("COLLAB_CONTROLLER_HUB_URL"))
     assert "livenessProbe" in controller.container and "readinessProbe" not in controller.container
     assert re.fullmatch(r"[0-9a-f]{64}", controller.annotations.get("checksum/run-models", "")), controller.annotations
-    sa = controller.pod["serviceAccountName"]
-    assert sa == "t-collab-hub-run-controller" and sa in r.service_accounts
-    [binding] = [b for b in r.bindings if any(s["name"] == sa for s in b["subjects"])]
-    role = r.roles[binding["roleRef"]["name"]]
+    role, workers = workers_namespace_of_their_own(r, workers=f"{r.release_namespace}-workers")
+    assert workers in r.namespaces, "the chart did not make the workers' namespace"
+    # The chart's own default, not a value the test adds: the namespace it makes refuses a privileged pod.
+    assert r.namespaces[workers]["metadata"]["labels"]["pod-security.kubernetes.io/enforce"] == "restricted"
     rules = {(rule["apiGroups"][0], rule["resources"][0]): sorted(rule["verbs"]) for rule in role["rules"]}
     assert rules == {
         ("apps", "deployments"): ["create", "delete", "deletecollection", "get", "list", "patch", "watch"],
@@ -439,11 +588,81 @@ def case_run_controller_remote(r: Rendered) -> None:
     assert controller.value("COLLAB_CONTROLLER_WORKER_CACHE_SIZE_LIMIT") == "10Gi"
     assert controller.value("COLLAB_CONTROLLER_WORKER_TMP_SIZE_LIMIT") == "2Gi"
     assert "run-cache" not in r.volumes and "run-tmp" not in r.volumes  # nothing of a worker's on the API pod
+    # Without a cache claim or a registry credential, neither reaches the controller: each pod's cache is its own.
+    for absent in ("COLLAB_CONTROLLER_WORKER_CACHE_CLAIM", "COLLAB_CONTROLLER_REGISTRY_CREDENTIAL",
+                   "COLLAB_CONTROLLER_REGISTRY_PLAIN_HTTP"):
+        assert absent not in controller.env, absent
+    assert "worker-cache" not in controller.volumes
+    [role] = [role for role in r.roles.values() if role["metadata"]["name"].endswith("run-controller")]
+    assert not any("pods" in rule["resources"] for rule in role["rules"]), "no eviction pod without a claim"
+
+
+def case_run_controller_remote_artifacts(r: Rendered) -> None:
+    # The cache claim and the registry credential reach the controller, which hands them to each worker pod:
+    # the claim as the cache every pod mounts, the credential to the init container that pulls the artifact, by
+    # the variable's name. The claim is of the workers' namespace, so the controller's pod mounts nothing of
+    # it; its Role there lets it run the eviction pod an uninstall needs.
+    controller = r.controller
+    assert controller is not None, "no run-controller Deployment"
+    assert controller.value("COLLAB_CONTROLLER_WORKER_CACHE_CLAIM") == "cog-cache"
+    assert "COLLAB_CONTROLLER_WORKER_CACHE_PATH" not in controller.env
+    assert "worker-cache" not in controller.volumes and "worker-cache" not in controller.mounts
+    [role] = [role for role in r.roles.values() if role["metadata"]["name"].endswith("run-controller")]
+    pods = [rule for rule in role["rules"] if "pods" in rule["resources"]]
+    assert pods and sorted(pods[0]["verbs"]) == ["create", "delete", "get"], role["rules"]
+    secret_ref(controller.env, "COLLAB_CONTROLLER_REGISTRY_CREDENTIAL", "hub-registry-pull", "credential")
+    assert controller.value("COLLAB_CONTROLLER_REGISTRY_CREDENTIAL_ENV") == "COLLAB_CONTROLLER_REGISTRY_CREDENTIAL"
+    assert controller.value("COLLAB_CONTROLLER_REGISTRY_PLAIN_HTTP") == "registry.cogs.svc:5000"
+    assert "COLLAB_HUB_API__RUNS__PACKAGES" not in r.env
+
+
+def workers_namespace_of_their_own(r: Rendered, *, workers: str) -> tuple[dict, str]:
+    """Issue #253: the controller's Role and RoleBinding are in ``workers``, the namespace its workers are made
+    in, bound to its ServiceAccount in the release namespace; the identity holds nothing in the release namespace,
+    and each worker's NetworkPolicy admits the controller's pods from there. Returns the Role and the namespace."""
+    controller = r.controller
+    hub = r.release_namespace
+    assert workers != hub
+    assert controller.deployment["metadata"]["namespace"] == hub
+    assert controller.value("COLLAB_CONTROLLER_NAMESPACE") == workers
+    sa = controller.pod["serviceAccountName"]
+    assert sa == "t-collab-hub-run-controller" and r.service_accounts[sa]["metadata"]["namespace"] == hub
+    [binding] = [b for b in r.bindings if any(s["name"] == sa for s in b["subjects"])]
+    assert binding["metadata"]["namespace"] == workers, binding["metadata"]
+    assert binding["subjects"] == [{"kind": "ServiceAccount", "name": sa, "namespace": hub}]
+    role = r.roles[binding["roleRef"]["name"]]
+    assert role["metadata"]["namespace"] == workers, role["metadata"]
+    # Nothing in the release namespace: no Role or RoleBinding there, and no grant across the cluster.
+    in_hub = [d["metadata"]["name"] for d in [*r.roles.values(), *r.bindings] if d["metadata"]["namespace"] == hub]
+    assert not in_hub, f"the controller's identity holds a grant in the release namespace: {in_hub}"
+    assert not r.cluster_grants, [d["metadata"]["name"] for d in r.cluster_grants]
+    # The NetworkPolicy's peer: the controller's pods, in the release namespace, by the label Kubernetes sets.
+    allow = json.loads(controller.value("COLLAB_CONTROLLER_ALLOW_INGRESS_FROM"))
+    assert allow == controller.selector, (allow, controller.selector)
+    peer_namespace = json.loads(controller.value("COLLAB_CONTROLLER_ALLOW_INGRESS_FROM_NAMESPACE"))
+    assert peer_namespace == {"kubernetes.io/metadata.name": hub}, peer_namespace
+    return role, workers
+
+
+def case_run_controller_remote_existing_namespace(r: Rendered) -> None:
+    # A workers' namespace the operator named and owns: the chart uses it and makes no Namespace for it.
+    role, workers = workers_namespace_of_their_own(r, workers="cog-workers")
+    assert workers not in r.namespaces, "the chart made a Namespace it was told exists"
+    assert role["rules"], role
 
 
 CASES = {
+    "membership-api": case_membership_api,
+    "membership-api-off": case_membership_api_off,
+    "home-page": case_home_page,
+    "web-client": case_web_client,
+    "root-host": case_root_host,
+    "root-host-listener": case_root_host_listener,
+    "no-root-host": case_no_root_host,
+    "sharepoint": case_sharepoint,
     "serve-off": case_serve_off,
     "serve-with-indexer": case_serve_with_indexer,
+    "account-link-with-indexer": case_account_link_with_indexer,
     "publish-with-indexer": case_publish_with_indexer,
     "serve-nebariapp": case_serve_nebariapp,
     "serve-nebariapp-no-timeout": case_serve_nebariapp_no_timeout,
@@ -451,6 +670,8 @@ CASES = {
     "serve-httproute-no-timeout": case_serve_httproute_no_timeout,
     "run-controller": case_run_controller,
     "run-controller-remote": case_run_controller_remote,
+    "run-controller-remote-artifacts": case_run_controller_remote_artifacts,
+    "run-controller-remote-existing-namespace": case_run_controller_remote_existing_namespace,
     "no-run-controller": case_no_run_controller,
     "features": case_features,
     "default": case_default,

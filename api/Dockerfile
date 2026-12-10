@@ -1,9 +1,11 @@
-FROM python:3.14.9-slim-trixie AS python
-FROM ghcr.io/astral-sh/uv:0.13.5 AS uv
-FROM node:24.22.1-bookworm-slim AS node
+# At least 3.14.10: the first 3.14 whose ssl module refuses the compromised eMudhra intermediates
+# whatever trust store it is handed (#285).
+FROM python:3.14.10-slim-trixie AS python
+FROM ghcr.io/astral-sh/uv:0.13.11 AS uv
+FROM node:26.13.1-bookworm-slim AS node
 # At least 0.82.1: the first pixi whose bundled roots exclude the compromised eMudhra chain, which
 # cogs/hermes/pixi.toml requires (requires-pixi).
-FROM ghcr.io/prefix-dev/pixi:0.83.0-bookworm-slim AS pixi
+FROM ghcr.io/prefix-dev/pixi:0.85.0-bookworm-slim AS pixi
 
 # The admin panel is a built bundle, so it is built here rather than committed.
 # `npm ci --ignore-scripts` installs exactly what package-lock.json pins and
@@ -66,7 +68,9 @@ RUN mkdir -p /opt/pixi && \
 ENV PIXI_HOME=/opt/pixi \
     PIXI_CACHE_DIR=/var/cache/collab-hub/pixi-cache
 
-USER nonroot
+# Numeric, not `nonroot`: Kubernetes cannot verify runAsNonRoot against a user name, and refuses to
+# start a worker pod that sets it without a runAsUser.
+USER 1000:1000
 
 WORKDIR /var/collab-hub-api
 COPY --from=builder --chown=nonroot:nonroot /var/collab-hub-api/.venv /var/collab-hub-api/.venv

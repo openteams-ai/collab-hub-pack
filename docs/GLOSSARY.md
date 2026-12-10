@@ -191,10 +191,20 @@ serve, check) and *invokes* it by calling its usage entry points.
 Orchestrator code never executes a Cog's internals. (ADR-0001 D2; seam
 note.)
 
-**Install.** Making a Cog invokable: fetch the package, provision its
-environment, run its checks, resolve its requirements, record the binding,
-derive its catalog card. Distinct from materialize — installing does not
-start a worker. (Cog-execution README, "Materialize / worker".)
+**Install.** Making a Cog invokable: fetch the package at its pinned digest,
+resolve its requirements through its own `resolve` over the hub's inventory,
+record the binding, run its `check` with that binding delivered, and keep
+its catalog card. `POST /v1/cogs/installs` asks; the run controller does
+each step and records it (`published`, `fetched`, `bound`, `invokable`).
+Distinct from materialize — installing starts no worker that outlives it.
+(Cog-execution README, "Materialize / worker"; [runs.md](cog-execution/runs.md#installing-a-cog-and-running-it-once).)
+
+**Inventory.** The satisfiers a hosting environment offers a Cog's
+`resolve`: one descriptor per served model, generated from the hub's
+`models:` block, and one per harness Cog installed on the hub, each by its
+reference, with no credential's value among them. Filtered before the Cog
+sees it, the plug point for sensitivity (#10). (ADR-0001 D3;
+[runs.md](cog-execution/runs.md#resolution-the-inventory-the-cogs-resolve-the-binding).)
 
 **Install reference.** The pinned `<host>/<repository>@<digest>` of one
 indexed Cog version — what a client hands to `nebi import`, and what the
@@ -212,14 +222,25 @@ so a committed claim answers instead of the work running again. (ADR-0002 D2;
 
 **Keyed claim.** How a step executed again within the same attempt avoids
 repeating a side effect: each interaction carries an idempotency key for its
-step attempt, the first writer of a key records its envelope, and a later
-invocation with that key gets the envelope back instead of acting again. An
-attempt lasts until its outcome is on the Track, so the claim covers a
-durable backend resuming after a crash, and a retry of a run interrupted
-before that step's outcome was recorded. A step whose failure was recorded
-runs again on retry, as a new attempt with a new key. Not a lease: it does
-not decide who runs a step, only that one attempt acts once. (ADR-0002 D1;
-issue #1.)
+step attempt; the worker *reserves* the key on the hub before it acts and
+*commits* its envelope after, and a later invocation with that key gets the
+envelope back instead of acting again. A key reserved by a worker that was
+lost before committing leaves the step *outcome-unknown*: nothing acts on it
+again, and a person reconciles it. An attempt lasts until its outcome is on
+the Track, so the claim covers a durable backend resuming after a crash, and a
+retry of a run interrupted before that step's outcome was recorded. A step
+whose failure was recorded runs again on retry, as a new attempt with a new
+key. Not a lease: it does not decide who runs a step, only that one attempt
+acts once. The hub serves it to workers as `/v1/claims`, authorized by the run
+token ([the seam](cog-execution/op-cog-seam.md#the-keyed-claim)). (ADR-0002
+D1; issue #1.)
+
+**Outcome-unknown.** The state of a step attempt whose worker reserved its key
+and was lost before committing its result: its side effect may have happened.
+The step fails with that code, the run API refuses to retry the run, and a
+platform operator settles what the worker did and records it
+(`collab-hub run reconcile`, the `outcome_reconciled` event on the Track);
+the run is then retried as a new attempt. ([states](cog-execution/states.md).)
 
 **Lifecycle runner.** The one component that runs a Cog's lifecycle —
 resolve, materialize, interact, read the envelope, Guards, Gate, idle or
@@ -241,18 +262,23 @@ lets go of it or dies. For development and the desktop. (ADR-0002 D12.)
 
 **Materialize / worker.** To materialize a Cog is to bring up a running
 instance of its `serve` entry point where the hub can reach it — on
-Kubernetes, a pod behind a Service. That running instance is a **worker**.
-Materialization happens behind the executor; teardown reclaims it. The
-first invocation of an installed Cog materializes a worker. (ADR-0001 D5;
-cog-execution README.)
+Kubernetes, a pod behind a Service whose init container pulls the Cog's own
+artifact at its pinned digest into a cache, under the artifact's digest, with
+the environment of its lock beside it. That
+running instance is a **worker**. Materialization happens behind the
+executor; teardown reclaims it. The first invocation of an installed Cog
+materializes a worker. (ADR-0001 D5; cog-execution README.)
 
 **Nebi.** The package manager for Cogs: `nebi pull` installs a Cog's
 files, `nebi run` executes one of its entry points, and publishing goes
-through Nebi to an OCI registry the hub indexes. (ADR-0001 D6.)
+through Nebi to an OCI registry the hub indexes. The hub's own puller
+(`collab_hub_execution.artifacts`) reads the artifact `nebi publish`
+produces, and its publisher produces the same one, for development and
+tests. (ADR-0001 D6.)
 
 **Remote worker.** A Cog worker at the `remote` agent location: a Deployment
-and a Service the run controller makes on its own cluster, of the hub's image
-running the Cog package's `serve` task, reached over service DNS through the
+and a Service the run controller makes on its own cluster, a pod of the hub's
+image running the Cog package's own `serve` task from its artifact, reached over service DNS through the
 same seam as a local worker, with no ServiceAccount token and a NetworkPolicy
 admitting only the controller. It outlives a controller that dies, and is
 reaped by name by the next controller to find its run. What a Kubernetes hub
@@ -343,6 +369,6 @@ the run machine. Each state is described in
 [`worker/`](../worker/README.md), that implements the worker side of the seam
 once — `/invoke` returning an envelope, the health probe, sessions and turns,
 the binding with the model's limits, the step's Frames, cancellation, usage,
-and the `/invoke` authentication hook; the keyed claim's client joins it with
-the claim — and hands each interaction to a harness adapter. A Cog may use it;
+the `/invoke` authentication hook and the keyed claim's client — and hands
+each interaction to a harness adapter. A Cog may use it;
 the hub requires only the seam and never imports the SDK. (ADR-0002 D5.)

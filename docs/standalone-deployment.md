@@ -79,6 +79,10 @@ fails.
 helm install collab-hub helm/collab-hub -n nebari-nexus --set namespace.create=false
 ```
 
+At `runs.controller.location: remote` the release also owns the workers'
+namespace (`runs.controller.workerNamespace`, [below](#running-cogs-in-pods));
+`workerNamespace.create: false` points it at one that exists.
+
 ## Exposure: Ingress or HTTPRoute
 
 `api.ingress.kind` chooses the routing object.
@@ -217,6 +221,24 @@ combination, but not restating the list is the better habit.)
   the organization that launched it, another organization's run being a 404. A
   request without credentials is a 401 there under the hardened map
   ([runs.md](cog-execution/runs.md#the-run-controller-and-the-run-api)).
+  `/v1/cogs/installs/**`, the installs, is the same, and installing or
+  removing takes the organization's owner role, or the platform operator's,
+  where the hub resolves memberships, or a user `cogs.install.allowedUsers`
+  names (on a claims-sourced hub, the only way; nobody by default): each route carries its
+  own auth dependency and scopes installs to the caller's organization, so a
+  `public` rule at `/v1/cogs` opens the catalog's discovery and never an
+  install ([runs.md](cog-execution/runs.md#installing-a-cog-and-running-it-once)).
+- `/v1/claims/**`, the keyed claim's routes for workers, is outside the map
+  altogether, like the registry surface: every request is authenticated by
+  the route itself with a worker's run token, which the hub's bearer auth would
+  refuse before the route saw it. A request without one, or whose bearer has
+  not the shape of a run token, is a 401 before anything is read; a key that
+  is no idempotency key is a 422 before anything is read; only then is the
+  run's Track read, and only that run's. No map entry can open the routes
+  ([the seam](cog-execution/op-cog-seam.md#the-keyed-claim)). Workers reach
+  them inside the cluster by the API's Service; the chart's default ingress
+  routes `/` to the API, so they are reachable from outside as well, and an
+  installation whose ingress lists its paths need not include `/v1/claims`.
 - The API routes under `/v1` need no entry: the default covers them, and each
   also carries its own auth dependency, so a `public` entry does not make
   frames or tasks anonymous. The one exception is the Cog catalog: a `public`
@@ -434,46 +456,99 @@ runs:
       provider = "anthropic"
       model = "claude-opus-5-5"
       auth_ref = "env:ANTHROPIC_API_KEY"
-
-      [cogs]
-      hermes = "default"
     extraEnv:
       - name: ANTHROPIC_API_KEY
         valueFrom:
           secretKeyRef: {name: claude, key: api-key}
+    worker:
+      cacheClaim: cog-cache                     # a ReadWriteMany claim you create in the workers' namespace; empty for an emptyDir per pod
+      registryCredential:
+        existingSecret: hub-registry-pull       # user:secret for the registry the install references name
+        key: credential
 ```
 
+- **A run names an installed Cog.** At `remote` the API is given no package
+  directory: `POST /v1/cogs/installs` pins a Cog from the catalog by digest,
+  the controller fetches it through the registry, binds it through the Cog's
+  own `resolve` over the inventory the `models` block generates, and checks
+  it on a worker with that binding delivered; then a run names it by its
+  reference, its digest or its install id
+  ([runs.md](cog-execution/runs.md#installing-a-cog-and-running-it-once)).
+  When the hub serves pulls (`cogs.serve.enabled`) the reference names the
+  hub's own `/v2/`, and `worker.registryCredential` is a registry credential
+  for it, `user:secret` as `POST /v1/cogs/registry-credentials` answers;
+  otherwise it is the backing registry's own credential. The controller
+  holds it, and hands it to each worker's init container alone.
 - **The controller is a Deployment of its own**, one replica of the API's
   image running `collab-hub-run-controller`, with a ServiceAccount and a
-  namespace-scoped Role over exactly the kinds it makes (Deployments,
-  Services, NetworkPolicies, and a Secret per worker, which it creates,
-  owned by the worker's Deployment so garbage collection removes it, and
-  never reads, lists or sweeps) and the verbs it uses. The API pod holds no
-  workload permissions, and may have as many replicas as its frame store
-  allows. The Role is in the release namespace, so the controller's identity
-  can start a pod under any ServiceAccount there and mount any Secret there,
-  the database URL among them: what putting workers beside the hub costs. A
-  namespace of the workers' own, holding the Role to them alone, is #253. The controller's id (`id`) is the same across rollouts; the new
-  pod's controller waits (`waitSeconds`) for the old one to let it go, and a
-  run picked up by an id that never returns is ended by a live controller.
-- **Each worker is a pod of its own**: the same image, running the Cog
-  package's `serve` task in the environment pixi builds on the pod's own
-  volumes the first time, so each pod builds it (`workerStartSeconds` bounds
-  that; materialization from a published artifact with a cache is #105). It
-  carries no ServiceAccount token, and a NetworkPolicy per worker admits only
-  the controller's pods to its `/invoke`, enforced by a policy-enforcing CNI.
-  The run token and the model key its Cog is bound to reach the pod through
-  a Secret of the worker's own (`envFrom`), never the pod template, and only
+  Role over exactly the kinds it makes (Deployments, Services,
+  NetworkPolicies, and a Secret per worker, which it creates, owned by the
+  worker's Deployment so garbage collection removes it, and never reads,
+  lists or sweeps) and the verbs it uses. The API pod holds no workload
+  permissions, and may have as many replicas as its frame store allows. The
+  controller's id (`id`) is the same across rollouts; the new pod's
+  controller waits (`waitSeconds`) for the old one to let it go, and a run
+  picked up by an id that never returns is ended by a live controller.
+- **Workers run in a namespace of their own** (`workerNamespace`), where the
+  controller's Role and RoleBinding are; its ServiceAccount stays in the
+  release namespace, bound across. The identity that makes workers therefore
+  holds nothing in the release namespace: it can start a pod under no
+  ServiceAccount there and mount no Secret there, the database URL and the
+  Keycloak client secret among them (#253). The namespace is
+  `workerNamespace.name`, `<release namespace>-workers` when empty, and never
+  the release namespace (the chart refuses that). The chart makes it unless
+  `workerNamespace.create: false` says it exists, with `workerNamespace.labels`
+  on it, `pod-security.kubernetes.io/enforce: restricted` by default: a worker
+  pod is what `restricted` admits, and the controller's identity, which may
+  create any Deployment there, is then refused a privileged pod, a `hostPath`
+  mount or `hostNetwork`, with which it could reach the node and the Secrets
+  of every hub pod on it. With `create: false`, put that label on the
+  namespace yourself; the chart labels nothing it did not make. The controller
+  reaches each worker's Service by its namespace-qualified DNS name, and each
+  worker's NetworkPolicy admits the controller's pods from the release
+  namespace, by the `kubernetes.io/metadata.name` label Kubernetes sets on
+  it. Upgrading a `remote` hub whose Role was in the release namespace moves
+  the Role and RoleBinding; runs in flight are interrupted, as any rollout of
+  the controller interrupts them, and a worker the previous controller left
+  in the release namespace is outside the new controller's sweep, so remove
+  it by hand: `kubectl -n <release namespace> delete deploy,svc,netpol -l
+  app.kubernetes.io/managed-by=collab-hub-executor`.
+- **Each worker is a pod of its own**: the hub's image, which ships pixi and
+  the artifact puller and no Cog. An init container pulls the Cog's artifact
+  at its pinned digest, every blob verified, into the cache under the
+  installing organization's scope and the artifact's digest, with the
+  environment directory of the package's `pixi.lock` beside it in that
+  scope, and the pod's container runs the package's own `serve` task there
+  in the environment pixi builds for that lock, locked. The Cog's container
+  mounts its package read-only and, writable, its lock's environment
+  directory of its organization alone: no two organizations share one, even
+  with the same lock. With `worker.cacheClaim` naming a claim of the
+  workers' namespace (ReadWriteMany where workers land on several nodes),
+  the next pod of any of that organization's artifacts with that lock finds the environment
+  and solves nothing again (`workerStartSeconds` bounds a first build;
+  several minutes for Hermes), a package found there is verified file for
+  file before a pod trusts it, and an uninstall evicts through a pod of that
+  namespace, which the controller's Role there admits (the controller's own
+  pod mounts nothing of the claim); with it empty, each pod has an `emptyDir`
+  of its own (`worker.cacheSizeLimit`) and builds its environment again. The
+  pod carries no ServiceAccount token, and a NetworkPolicy per
+  worker admits only the controller's pods to its `/invoke`, enforced by a
+  policy-enforcing CNI. The run token, the binding file and the key its
+  binding names reach the pod through a Secret of the worker's own
+  (`envFrom`, and a volume that mounts the file alone under
+  `/etc/collab-hub/binding`), the registry credential through a second
+  Secret the init container alone reads, never the pod template, and only
   the token's hash is on the Track. The pod runs restricted (`runAsNonRoot`,
   no privilege escalation, capabilities dropped, the runtime's seccomp
-  profile), with `worker.resources` and size limits on its two volumes
-  (`worker.cacheSizeLimit`, the environment pixi builds, several GiB for
-  Hermes; `worker.tmpSizeLimit`, its HOME). Workers need egress to
-  conda-forge and PyPI to build their environment, and to the model
-  endpoints the binding names; egress is otherwise open (#11), the database
-  service included.
-- **Its Track** is the hub's database (`frames.postgres`); the chart refuses
-  the controller without it. `models` and `extraEnv` are as below.
+  profile), with `worker.resources` and size limits on its volumes
+  (`worker.tmpSizeLimit`, its HOME). Workers need egress to the registry the
+  reference names, to conda-forge and PyPI to build their environment, and
+  to the model endpoints the binding names; egress is otherwise open (#11),
+  the database service included.
+- **Its Track and its installs** are the hub's database (`frames.postgres`,
+  migrations 12 to 19); the chart refuses the controller without it.
+  `models` and `extraEnv` are as below; `[cogs]` in the block binds only a
+  package run by name, which the `remote` location offers none of.
 
 ## Running Cogs beside the API
 
@@ -482,6 +557,14 @@ in the API's pod instead, as a second container of the same image, and it
 runs each Cog launched through the API as a process of that pod, the `local`
 agent location ([runs.md](cog-execution/runs.md#agent-locations)). What
 follows is that shape.
+
+At either location the chart tells the controller where the API is
+(`COLLAB_CONTROLLER_HUB_URL`: the API in the same pod, or its Service inside
+the cluster), and the controller hands it to each worker as `COLLAB_HUB_URL`,
+where the worker reserves and commits its step's keyed claim with its run token
+([runs.md](cog-execution/runs.md#the-keyed-claim)). A worker pod reaches the
+API's Service like any client; the claim routes authenticate it by the run
+token, outside the protection map.
 
 ```yaml
 runs:

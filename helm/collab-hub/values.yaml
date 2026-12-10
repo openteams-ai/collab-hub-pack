@@ -523,6 +523,20 @@ frames:
       # this mapping is looked up instead, which needs group-read authority.
       # Example: {"/llm": "fcd9e0f8-d05e-4e13-ae25-97846cfade17"}
       groupIds: {}
+  membershipApi:
+    # -- Client ids of the add-on services (for example usage control and a
+    # subscription manager) allowed to read organization membership through
+    # GET /v1/membership/... (docs/membership-api.md). Empty, the default,
+    # mounts nothing. Each add-on signs in with its own client-credentials
+    # client; a token is accepted only when its azp is listed here AND it
+    # carries the same id in Keycloak's client_id claim, so a person signing in
+    # through an add-on's client is refused. Requires frames.auth.orgSource
+    # membership or single, and frames.auth.bearer.jwksUrl.
+    clientIds: []
+    # -- Audience a service token must carry. Empty skips the audience check;
+    # set it (with an audience mapper on each add-on client) so a token minted
+    # for some other resource server is not accepted here.
+    audience: ""
   storage:
     # -- Frame content backend used by the API: local or s3.
     backend: local
@@ -643,6 +657,36 @@ connectors:
     notionVersion: "2022-06-28"
     # -- Timeout for broker and Notion API requests.
     requestTimeoutSeconds: 10
+  sharepoint:
+    # -- Keycloak broker token endpoint for the linked Microsoft identity (IdP
+    # alias `microsoft`). Normal hub users must also receive the broker client
+    # role `read-token` through their default role or group; otherwise Keycloak
+    # returns 403. See docs/sharepoint-connector.md.
+    brokerTokenUrl: ""
+    # -- Microsoft Graph API base URL. Override for local fake Graph API smoke tests.
+    apiBaseUrl: https://graph.microsoft.com/v1.0
+    # -- Timeout for broker, Graph search and metadata requests.
+    requestTimeoutSeconds: 15
+    # -- Timeout for file downloads and Office -> PDF conversion.
+    downloadTimeoutSeconds: 30
+    # -- Largest file (bytes) the read route downloads before extracting text.
+    # Larger files are reported as unsupported with their metadata.
+    maxDownloadBytes: 26214400
+    # -- Text extraction runs in a separate worker process, one at a time. A
+    # parse that overruns this deadline is killed and the file is reported as
+    # unsupported; the API keeps serving.
+    extractionTimeoutSeconds: 30
+    # -- Memory ceiling (bytes) for that worker. Keep it inside the pod's
+    # headroom: the chart's default memory limit is 512Mi.
+    extractionMemoryLimitBytes: 268435456
+    # -- Document reads (PDF and Office) are admitted one at a time, from before
+    # the download to after the parse, so a waiting read never holds a body. A
+    # read not admitted within this many seconds answers 503 with Retry-After.
+    extractionWaitSeconds: 10
+    # -- Whether search also returns files from each user's personal OneDrive.
+    # Off: SharePoint document libraries only, so a daily digest never surfaces
+    # someone's private drafts by default.
+    includePersonalOnedrive: false
 
 userDirectory:
   # -- Whether to configure Collab Hub API access to the hub user directory.
@@ -725,7 +769,8 @@ cogs:
     # -- ConfigMap holding the CA certificate(s) that signed the registries'
     # gateway-issued certificates (dev clusters run a private CA). Mounted
     # read-only at /etc/collab-hub/cogs-ca and passed to every source that
-    # does not set its own caBundlePath. Empty means system trust only.
+    # does not set its own caBundlePath. Empty means httpx's default: the
+    # certifi Mozilla bundle, or SSL_CERT_FILE / SSL_CERT_DIR when set.
     configMap: ""
     # -- Key in that ConfigMap holding the PEM bundle.
     key: ca.crt
@@ -816,6 +861,71 @@ cogs:
     # outage. Publishing again to a pending name is never refused by it.
     maxPendingRepositories: 20
 
+  install:
+    # Who may install Cogs on a hub that resolves no roles. Installing runs the
+    # Cog's `resolve` and `check` with the hub's model key delivered. Where the
+    # Hub resolves organizations from membership, the organization's owners and
+    # platform operators install without being named here.
+    # -- User ids (the Hub's ACL principal) that may install and uninstall
+    # whatever their role. Under claims-sourced auth, the only users who may.
+    # Nobody, by default.
+    allowedUsers: []
+
+# The browser web surface (docs/web-surface.md). Enabling it -- the OIDC client,
+# its secret, the session secret -- goes through api.deployment.extraEnv, where
+# valueFrom is accepted; only the settings that are safe in a rendered manifest
+# live here.
+web:
+  # -- Where the signed-in navigation's "Account" link points: an external page
+  # (plan, usage, invoices) that an add-on provides. Empty (default) renders no
+  # link and needs no billing configuration. Must be an absolute https URL
+  # (http only on loopback) with no credentials; the API applies the full rule
+  # at startup. Becomes COLLAB_HUB_API__WEB__ACCOUNT_PAGE_URL on the API only.
+  accountPageUrl: ""
+
+# The Collab Hub home page (/web/home): where its links point, and whether
+# the hub's root host answers with it. See docs/web-surface.md.
+home:
+  # -- The domain the home page (/web/home) builds its links from: the web
+  # client and its Frames page at collab.<domain>. Empty takes the
+  # issuer's host without its leading "keycloak.", as the desktop does. A bare
+  # host name. Becomes COLLAB_HUB_API__WEB__HUB_DOMAIN on the API only.
+  hubDomain: ""
+  # -- Whether this hub runs the Collab web client at collab.<hubDomain>.
+  # false (the default) shows no link into it on the home and account pages;
+  # true adds "Collab", "Frames", "Open Collab" and "Manage your Frames". Set
+  # it only where the web client actually runs. Becomes
+  # COLLAB_HUB_API__WEB__WEB_CLIENT on the API only.
+  webClient: false
+  # -- Where the home page's desktop download link points: the Collab macOS
+  # installer, the same file for every hub. Empty renders no link. Same rules
+  # as accountPageUrl.
+  desktopDownloadUrl: "https://openteams-collab.s3.us-west-2.amazonaws.com/collab-desktop-macos.dmg"
+  # -- Where the home page's docs link points. Empty renders no link. Same
+  # rules as accountPageUrl.
+  docsUrl: ""
+  rootHost:
+    # -- Serve the hub's pages on its root host (home.hubDomain): "/" opens
+    # the home page on that host, and /web, /invite and /admin go to the API.
+    # The exact "/" and these prefixes outrank another app's "/" prefix on
+    # the same host, so they take over from it without it being removed;
+    # nothing else is routed there. Point COLLAB_HUB_API__WEB__PUBLIC_BASE_URL
+    # at this host so sign-in returns here, and register
+    # https://<home.hubDomain>/web/oidc/callback with the Keycloak client.
+    enabled: false
+    # -- Namespace the route is created in. Empty is the release namespace.
+    # Set it when another app owns a listener for the root host that only
+    # admits routes from its own namespace: the Nebari operator gives
+    # nebari-landing such a listener, open to nebari-system only.
+    namespace: ""
+    # -- Gateways the route attaches to. The default is the Nebari gateway;
+    # no sectionName, so it attaches to every listener that admits it. Name
+    # the root host's own listener (sectionName) where one exists, since a
+    # listener for the exact host takes that host's traffic from the others.
+    parentRefs:
+      - name: nebari-gateway
+        namespace: envoy-gateway-system
+
 # Feature flags for work in progress that is on main but not yet exposed. Every
 # flag is off until it is listed here and set to true; each entry becomes
 # COLLAB_HUB_API__FEATURES__<NAME>. See docs/feature-flags.md.
@@ -825,15 +935,17 @@ features: {}
 # is what runs the Cogs launched through it.
 runs:
   controller:
-    # -- Run a run controller, so this hub runs the Cogs launched through /v1/runs, from the Cog packages the
-    # image ships under /opt/collab-hub/cogs. Where each Cog's worker runs is `location`. Needs
-    # frames.postgres, the Track.
+    # -- Run a run controller, so this hub runs the Cogs launched through /v1/runs: at the remote location the
+    # Cogs installed by digest from the catalog (POST /v1/cogs/installs), each worker its own artifact pulled
+    # into a pod; at the local location the Cog packages the image ships under /opt/collab-hub/cogs. Where each
+    # Cog's worker runs is `location`. Needs frames.postgres, the Track and the installs.
     enabled: false
     # -- Where a Cog's worker runs. `remote`: the controller is a Deployment of its own, with a ServiceAccount
-    # and a namespace-scoped Role over the workloads it makes, and each worker is a pod of its own, reached
-    # only by the controller (a NetworkPolicy per worker); the API holds no workload permissions: how a hub is
-    # deployed. `local`: the controller is a second container of the API's pod and each worker a process of
-    # that pod, not isolated from the API, for a development hub only; needs one API replica. The default is
+    # and a Role over the workloads it makes in a namespace of the workers' own (`workerNamespace`), and each
+    # worker is a pod of its own there, reached only by the controller (a NetworkPolicy per worker); the API
+    # holds no workload permissions: how a hub is deployed. `local`: the controller is a second container of the
+    # API's pod and each worker a process of that pod, not isolated from the API, for a development hub only; needs
+    # one API replica. The default is
     # `local`, what a hub that enabled the controller before this setting existed has: moving to `remote` is
     # a change of values, never of the chart's version.
     location: local
@@ -869,11 +981,45 @@ runs:
     resources: {}
     # -- At the remote location, annotations on the controller's ServiceAccount (a cloud identity, say).
     serviceAccountAnnotations: {}
+    # -- At the remote location, the namespace of the workers' own: where each worker pod is made, and where the
+    # controller's Role and RoleBinding are, so the controller's identity (its ServiceAccount, in the release
+    # namespace) holds no permission in the release namespace: the hub's Secrets, the database URL among them, and
+    # the API's ServiceAccount are out of its reach. `name` is the namespace, `<release namespace>-workers` when
+    # empty; it is never the release namespace. `create` is whether the chart makes it: false for one that exists,
+    # or the install fails on a Namespace the release did not create. `labels` go on the Namespace the chart makes.
+    # Pod Security `restricted` is enforced there by default: a worker pod is what `restricted` admits, and the
+    # controller's identity, which may create any Deployment there, is then refused a privileged pod, a `hostPath`
+    # mount or `hostNetwork`, with which it could reach the node and the Secrets of every hub pod on it. Helm merges
+    # maps, so labels an operator adds keep this one unless they set it to null. With `create: false`, put
+    # `pod-security.kubernetes.io/enforce: restricted` on the namespace yourself; the chart labels nothing it did
+    # not make.
+    workerNamespace:
+      name: ""
+      create: true
+      labels:
+        pod-security.kubernetes.io/enforce: restricted
     # -- At the remote location, each worker pod: its resources, and the size limits of its two volumes, the
-    # cache pixi builds the Cog's environment on (Hermes's is several GiB) and its /tmp (its HOME). Past a
-    # limit the kubelet evicts the pod, which the controller records as the step's failure. The pod's
-    # securityContext is the executor's: runAsNonRoot, no privilege escalation, every capability dropped,
-    # the runtime's seccomp profile, which Pod Security `restricted` admits.
+    # cache its Cog's artifact is pulled into and pixi builds the environment on (Hermes's is several GiB)
+    # and its /tmp (its HOME). Past a limit the kubelet evicts the pod, which the controller records as the
+    # step's failure. The pod's securityContext is the executor's: runAsNonRoot, no privilege escalation,
+    # every capability dropped, the runtime's seccomp profile, which Pod Security `restricted` admits.
+    #
+    # A worker is the Cog's own published artifact, pulled by its pinned digest in an init container of the
+    # hub's image, and run with the package's `serve` task in the environment pixi builds from its lock:
+    # nothing of a Cog is baked into the image. With `cacheClaim` naming a PersistentVolumeClaim of the workers'
+    # namespace (ReadWriteMany where workers may land on several nodes), every worker pod shares the cache,
+    # scoped by the installing organization: each package under its organization and its artifact's digest,
+    # verified file for file before a pod trusts it and mounted read-only to the Cog, and one environment per
+    # organization and pixi.lock digest, the only part a Cog may write, so a second run of that organization
+    # on the same lock solves nothing again and no organization's Cog writes what another's imports; an
+    # uninstall evicts them through a pod of that namespace. Empty, each
+    # pod has an emptyDir of its own, bounded by `cacheSizeLimit`, and builds its environment again.
+    #
+    # The pull reaches the registry the install's reference names, the hub's own /v2 when the hub serves pulls
+    # (cogs.serve.enabled), with a registry credential (user:secret, what POST /v1/cogs/registry-credentials
+    # exchanges a session for, or the backing registry's own) read from `registryCredential.existingSecret`,
+    # which the init container alone is given. `registryPlainHttp` names registry hosts reached over plain
+    # HTTP, for a cluster-local one in development.
     worker:
       resources:
         requests:
@@ -884,3 +1030,8 @@ runs:
           memory: 4Gi
       cacheSizeLimit: 10Gi
       tmpSizeLimit: 2Gi
+      cacheClaim: ""
+      registryCredential:
+        existingSecret: ""
+        key: credential
+      registryPlainHttp: []

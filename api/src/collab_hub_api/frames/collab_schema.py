@@ -1021,6 +1021,112 @@ COLLAB_SCHEMA_MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             """,
         ),
     ),
+    (
+        17,
+        (
+            # The keyed claim (issue #104): what became of each step attempt's
+            # idempotency key, beside the Track. A worker reserves the key on
+            # the hub before it acts and commits its result envelope after, so
+            # a replay of a committed key is answered with the envelope, and a
+            # replay of a key reserved by a worker that was lost before
+            # committing moves it to `outcome_unknown`, on which nothing acts
+            # again until a person reconciles it (`recorded`, naming them).
+            # `worker` is the sha256 of the run token of the worker holding
+            # the reservation. The execution package's `PostgresClaimStore`
+            # reads and writes it; the API serves it to workers as
+            # /v1/claims, authorized by the run token. Appended to that
+            # store's `_SCHEMA` too; test_track_ddl.py holds them equal. Rows
+            # past the claim retention (30 days since they last changed) whose
+            # attempt's outcome is on the Track are pruned by the API as the
+            # routes are used; a reservation with no outcome yet is kept.
+            """
+            CREATE TABLE IF NOT EXISTS collab_claims (
+                run_id       text NOT NULL,
+                key          text NOT NULL,
+                state        text NOT NULL,
+                worker       text,
+                envelope     jsonb,
+                reserved_at  timestamptz NOT NULL,
+                committed_at timestamptz,
+                updated_at   timestamptz NOT NULL,
+                actor        text,
+                PRIMARY KEY (run_id, key)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS collab_claims_updated ON collab_claims (updated_at)",
+        ),
+    ),
+    (
+        18,
+        (
+            # Realm sessions that have ended (openteams-ai/subscription-manager-pack#79): Keycloak's
+            # back-channel logout names the realm session's `sid`, and the
+            # web surface refuses a session cookie minted for a `sid` here,
+            # on every replica (`web/ended_sessions.py`). The Hub's own Log
+            # out records its session here too. A row older than the web
+            # session lifetime cannot match a live cookie, so each logout
+            # deletes those.
+            """
+            CREATE TABLE IF NOT EXISTS collab_web_ended_sessions (
+                sid      text PRIMARY KEY,
+                ended_at timestamptz NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS collab_web_ended_sessions_ended_at ON collab_web_ended_sessions (ended_at)",
+        ),
+    ),
+    (
+        19,
+        (
+            # The installs (issue #105): each Cog pinned by digest on this
+            # hub, what its install has reached (`published`, `fetched`,
+            # `bound`, `invokable`, `uninstalled`: the execution package's
+            # install machine), the binding its own
+            # `resolve` produced, and the step that failed when one did. The
+            # API records that an install or its removal was asked for; the
+            # run controller moves it, and appends each move to the install's
+            # own event log. Appended to `PostgresInstallStore._SCHEMA` too;
+            # execution/tests/test_installs.py holds them equal. One live
+            # install of a digest per organization; an uninstalled row stays,
+            # so the log it names stays readable.
+            """
+            CREATE TABLE IF NOT EXISTS collab_cog_installs (
+                id                     text PRIMARY KEY,
+                org_id                 text,
+                reference              text NOT NULL,
+                digest                 text NOT NULL,
+                cog_id                 text,
+                card                   jsonb NOT NULL DEFAULT '{}'::jsonb,
+                state                  text NOT NULL,
+                controller             text,
+                lock_digest            text,
+                binding_id             text,
+                binding                jsonb,
+                failure                text,
+                failed_step            text,
+                requested_by           text,
+                uninstall_requested_by text,
+                created_at             timestamptz NOT NULL DEFAULT now(),
+                updated_at             timestamptz NOT NULL DEFAULT now()
+            )
+            """,
+            "CREATE UNIQUE INDEX IF NOT EXISTS collab_cog_installs_one_live "
+            "ON collab_cog_installs (org_id, digest) WHERE state <> 'uninstalled'",
+            "CREATE INDEX IF NOT EXISTS collab_cog_installs_state ON collab_cog_installs (state)",
+            "CREATE SEQUENCE IF NOT EXISTS collab_cog_install_event_sequence",
+            """
+            CREATE TABLE IF NOT EXISTS collab_cog_install_events (
+                sequence    bigint PRIMARY KEY DEFAULT nextval('collab_cog_install_event_sequence'),
+                install_id  text NOT NULL,
+                event_type  text NOT NULL,
+                payload     jsonb NOT NULL DEFAULT '{}'::jsonb,
+                occurred_at timestamptz NOT NULL DEFAULT now()
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS collab_cog_install_events_install "
+            "ON collab_cog_install_events (install_id, sequence)",
+        ),
+    ),
 )
 
 

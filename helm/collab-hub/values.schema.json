@@ -796,6 +796,26 @@
             }
           }
         },
+        "membershipApi": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clientIds": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^\\S+$"
+              },
+              "description": "Client ids of the add-on services allowed to read organization membership. Empty mounts nothing."
+            },
+            "audience": {
+              "type": "string",
+              "pattern": "^(\\S(.*\\S)?)?$",
+              "description": "Audience a service token must carry; empty skips the audience check."
+            }
+          }
+        },
         "invitations": {
           "type": "object",
           "additionalProperties": false,
@@ -931,6 +951,45 @@
             }
           },
           "additionalProperties": false
+        },
+        "sharepoint": {
+          "type": "object",
+          "properties": {
+            "brokerTokenUrl": {
+              "type": "string"
+            },
+            "apiBaseUrl": {
+              "type": "string"
+            },
+            "requestTimeoutSeconds": {
+              "type": "number",
+              "minimum": 1
+            },
+            "downloadTimeoutSeconds": {
+              "type": "number",
+              "minimum": 1
+            },
+            "maxDownloadBytes": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "extractionTimeoutSeconds": {
+              "type": "number",
+              "minimum": 1
+            },
+            "extractionMemoryLimitBytes": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "extractionWaitSeconds": {
+              "type": "number",
+              "minimum": 0
+            },
+            "includePersonalOnedrive": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false
@@ -1054,6 +1113,20 @@
           },
           "additionalProperties": false
         },
+        "install": {
+          "type": "object",
+          "properties": {
+            "allowedUsers": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
         "serve": {
           "type": "object",
           "properties": {
@@ -1094,6 +1167,89 @@
           "properties": {
             "resources": {
               "$ref": "#/$defs/resources"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "web": {
+      "type": "object",
+      "description": "The browser web surface's chart-managed settings (docs/web-surface.md). Enabling the surface goes through api.deployment.extraEnv.",
+      "properties": {
+        "accountPageUrl": {
+          "type": "string",
+          "description": "External account page the signed-in navigation links to; empty renders no link. Absolute https URL (http only on loopback), no credentials; the API applies the full rule at startup.",
+          "pattern": "^$|^([Hh][Tt][Tt][Pp][Ss]://([A-Za-z0-9._-]+|\\[[0-9A-Fa-f:.]+\\])|[Hh][Tt][Tt][Pp]://([Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|127\\.0\\.0\\.1|\\[::1\\]))(:[0-9]{1,5})?([/?#][^\\s\\x00-\\x1f\\x7f]*)?$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "home": {
+      "type": "object",
+      "description": "The Collab Hub home page: its links, and the root-host redirect to it.",
+      "properties": {
+        "hubDomain": {
+          "type": "string",
+          "description": "Domain the home page builds its links from; empty takes the issuer's host without keycloak. A bare host name.",
+          "pattern": "^$|^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$"
+        },
+        "webClient": {
+          "type": "boolean",
+          "description": "Whether the hub runs the Collab web client at collab.<hubDomain>; false (default) shows no link into it."
+        },
+        "desktopDownloadUrl": {
+          "type": "string",
+          "description": "The home page's desktop download link; empty renders none. Same shape as accountPageUrl.",
+          "pattern": "^$|^([Hh][Tt][Tt][Pp][Ss]://([A-Za-z0-9._-]+|\\[[0-9A-Fa-f:.]+\\])|[Hh][Tt][Tt][Pp]://([Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|127\\.0\\.0\\.1|\\[::1\\]))(:[0-9]{1,5})?([/?#][^\\s\\x00-\\x1f\\x7f]*)?$"
+        },
+        "docsUrl": {
+          "type": "string",
+          "description": "The home page's docs link; empty renders none. Same shape as accountPageUrl.",
+          "pattern": "^$|^([Hh][Tt][Tt][Pp][Ss]://([A-Za-z0-9._-]+|\\[[0-9A-Fa-f:.]+\\])|[Hh][Tt][Tt][Pp]://([Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|127\\.0\\.0\\.1|\\[::1\\]))(:[0-9]{1,5})?([/?#][^\\s\\x00-\\x1f\\x7f]*)?$"
+        },
+        "rootHost": {
+          "type": "object",
+          "description": "The hub's pages on home.hubDomain: / opens the home page, /web, /invite and /admin go to the API.",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "parentRefs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "namespace": {
+                    "type": "string"
+                  },
+                  "sectionName": {
+                    "type": "string"
+                  },
+                  "port": {
+                    "type": "integer"
+                  },
+                  "group": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "namespace": {
+              "type": "string",
+              "description": "Namespace the route is created in; empty is the release namespace."
             }
           },
           "additionalProperties": false
@@ -1186,7 +1342,7 @@
                 "local",
                 "remote"
               ],
-              "description": "Where a Cog's worker runs: a pod of its own (remote), or a process of the API's pod (local, the default)."
+              "description": "Where a Cog's worker runs: a pod of its own in the workers' namespace (remote), or a process of the API's pod (local, the default)."
             },
             "serviceAccountAnnotations": {
               "type": "object",
@@ -1195,7 +1351,7 @@
             "worker": {
               "type": "object",
               "additionalProperties": false,
-              "description": "At the remote location, each worker pod: its resources and the size limits of its cache and /tmp volumes.",
+              "description": "At the remote location, each worker pod: its resources, the size limits of its cache and /tmp volumes, the claim the cache may be, and how the pull reaches the registry.",
               "properties": {
                 "resources": {
                   "type": "object",
@@ -1208,6 +1364,56 @@
                 "tmpSizeLimit": {
                   "type": "string",
                   "description": "The size limit of a worker's /tmp, its HOME."
+                },
+                "cacheClaim": {
+                  "type": "string",
+                  "description": "A PersistentVolumeClaim every worker pod and the controller mount as the artifact and environment cache; an emptyDir per pod when empty."
+                },
+                "registryCredential": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "The Secret holding the registry credential (user:secret) a worker's init container pulls the Cog's artifact with.",
+                  "properties": {
+                    "existingSecret": {
+                      "type": "string"
+                    },
+                    "key": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                "registryPlainHttp": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "description": "Registry hosts reached over plain HTTP, for a cluster-local registry in development."
+                }
+              }
+            },
+            "workerNamespace": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "At the remote location, the namespace of the workers' own: where worker pods are made and the controller's Role is. Never the release namespace.",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "maxLength": 63,
+                  "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
+                  "description": "The namespace; `<release namespace>-workers` when empty."
+                },
+                "create": {
+                  "type": "boolean",
+                  "description": "Whether the chart makes the Namespace; false for one that exists."
+                },
+                "labels": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "description": "Labels on the Namespace the chart makes; `pod-security.kubernetes.io/enforce: restricted` by default."
                 }
               }
             }

@@ -120,6 +120,30 @@ Outside the chart (a bare process, docker-compose), the same mechanism works
 with any variable names: put `"password_env": "MY_VAR"` in the JSON and set
 `MY_VAR`.
 
+### What the credential must be allowed to do
+
+The Secret says *where* the credential lives; the registry decides what it
+may do, and the indexer needs more than a pull-only credential. Harbor's
+`repository:list` is a separate permission from `repository:pull`, and the
+sweep's very first call — listing a project's repositories — needs it. A robot
+account created with Harbor's usual pull-only set fails every sweep at that
+call with a bare `403 forbidden`, before any artifact is read:
+
+```
+GET /api/v2.0/projects/cogs/repositories -> 403
+cog_index_source_failed source=harbor-dev reason="list_repositories: RegistrySourceAuthError: source 'harbor-dev': the registry API refused the configured credential for /projects/cogs/repositories (HTTP 403); the credential is probably missing the project-scoped repository:list permission, or the credential does not have access to the configured project"
+```
+
+| Kind | Grant the credential | Why |
+| --- | --- | --- |
+| `harbor` | Project-scoped `repository:list`, `repository:pull`, `artifact:list` on each project in `projects` | `repository:list` enumerates the project's repositories, `artifact:list` enumerates what is in each one, and `repository:pull` fetches the manifests and the `COG.md` blobs. |
+| `static` | Pull on each repository in `repositories` (and in the index document, if `indexUrl` is set) | A static source enumerates through the OCI distribution API alone, so tag listing, manifest reads and blob reads are all covered by the registry's pull right. |
+
+The indexer only reads; none of these needs push, delete, or project
+admin. A project-scoped robot account in Harbor (*Project → Robot Accounts*)
+with exactly the 3 permissions above is enough. A system-scoped robot works
+too but grants more than the indexer uses.
+
 ## CA bundle
 
 Dev clusters front the registry with a certificate from a private CA. Put the
@@ -136,7 +160,8 @@ The chart mounts it read-only at `/etc/collab-hub/cogs-ca/<key>` (the API
 container runs with a read-only root filesystem, so this is a volume, not a
 file written at startup) and passes that path as `ca_bundle_path` to every
 source that does not set its own `caBundlePath`. Leave `configMap` empty to
-use system trust only.
+use httpx's default trust: certifi's Mozilla bundle, or `SSL_CERT_FILE` /
+`SSL_CERT_DIR` when either is set in the API's environment.
 
 ## Indexer
 
@@ -543,10 +568,11 @@ All three need an ordinary Hub sign-in and answer 404
   and to a pull token; the backing registry has never heard of it.
 
 **What "the Hub session ends" means here.** The credential records the `sid`
-of the session it was exchanged from, but the Hub has no channel to learn
-that a Keycloak session ended (no introspection call, no back-channel
-logout), and none was added for this. What bounds a credential after
-sign-out is therefore: the client revoking it, by id (clients are expected
+of the session it was exchanged from, but nothing revokes it when that
+Keycloak session ends: there is no introspection call, and the Hub's
+back-channel logout ([web-surface.md](web-surface.md#back-channel-logout-ending-the-web-session-when-the-realm-session-ends))
+ends only web session cookies, not registry credentials. What bounds a
+credential after sign-out is therefore: the client revoking it, by id (clients are expected
 to revoke each credential they hold when they are done with it and at
 sign-out, and not to rely on the revoke-all route), and its lifetime,
 fifteen minutes by default.

@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 import sys
@@ -15,6 +16,7 @@ from pydantic import (
     SecretStr,
     TypeAdapter,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -96,6 +98,7 @@ from .frames.usage import (
 )
 from .tasks.store import InMemoryTaskStore, PostgresTaskStore
 from .user_directory import DisabledUserDirectoryClient, KeycloakUserDirectoryClient, UserDirectoryClient
+from .web.oidc import invalid_link_url_reason
 
 
 def interactive_session() -> bool:
@@ -135,13 +138,11 @@ class ServerConfig(BaseModel):
     def _root_path_is_a_prefix(cls, value: str) -> str:
         if value and not value.startswith("/"):
             raise ValueError(
-                'root_path must start with "/": use "" to serve at the root of the host, '
-                'or a prefix such as "/hub"'
+                'root_path must start with "/": use "" to serve at the root of the host, or a prefix such as "/hub"'
             )
         if value.endswith("/"):
             raise ValueError(
-                'root_path must not end with "/": use "" to serve at the root of the host, '
-                'or a prefix such as "/hub"'
+                'root_path must not end with "/": use "" to serve at the root of the host, or a prefix such as "/hub"'
             )
         return value
 
@@ -260,11 +261,12 @@ class SecurityConfig(BaseModel):
 WEB_SESSION_LIFETIME_CEILING_SECONDS = 8 * 3600
 """Hard ceiling on a web session's absolute lifetime, and its default.
 
-Not a suggestion: the session cookie is stateless and cannot be revoked
-server-side before it expires, so this number *is* the window in which a
-cookie captured before sign-out keeps asserting its holder's identity. The
-documented risk argument rests on it, so the configuration may lower it and
-may not raise it.
+Not a suggestion: the session cookie is signed, not stored, and the server
+ends one early only when its realm session ends (a back-channel logout, or
+this surface's own Log out; ``web.ended_sessions``). A cookie whose realm
+session lives on keeps asserting its holder's identity until it expires, so
+this number *is* that window. The documented risk argument rests on it, so
+the configuration may lower it and may not raise it.
 """
 
 WEB_SESSION_SECRET_MIN_LENGTH = 32
@@ -296,6 +298,9 @@ def _check_session_secret(secret: str) -> None:
             " signs every browser session cookie. Generate it with"
             " `python -c 'import secrets; print(secrets.token_urlsafe(32))'`."
         )
+
+
+_HUB_DOMAIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*")
 
 
 class WebConfig(BaseModel):
@@ -350,6 +355,51 @@ class WebConfig(BaseModel):
     revoked.
     """
 
+    account_page_url: str = ""
+    """Where the signed-in navigation's "Billing" link points, if anywhere.
+
+    Empty (the default) renders no link: a Hub install shows nothing and
+    needs no billing configuration. The page itself -- plan, usage,
+    invoices -- belongs to whichever add-on provides it; the Hub only links
+    to it, from this value and never from the request (issue #275).
+
+    When set it follows the same rules as ``public_base_url``, except that a
+    query and fragment are allowed
+    (:func:`~.web.oidc.invalid_link_url_reason`): absolute ``https://`` (plain
+    ``http://`` only on loopback), a real host, a valid port, no credentials,
+    no control characters. The value is written into an ``href`` on every
+    signed-in page, so a ``javascript:`` or cleartext value is refused at
+    startup rather than shipped to every browser.
+    """
+
+    desktop_download_url: str = ""
+    """Where the home page's "Download Collab" link points. Empty renders no
+    link. Same rules as ``account_page_url``."""
+    docs_url: str = ""
+    """Where the home page's "Docs" link points. Empty renders no link. Same
+    rules as ``account_page_url``."""
+
+    web_client: bool = False
+    """Whether this hub runs the Collab web client at ``collab.<hub_domain>``.
+
+    Off (the default) renders no link into it, so a hub where nothing answers
+    at ``collab.<domain>``, such as the public one, shows no dead links
+    (issue #332). On, the home and account pages link to it: "Collab" and
+    "Frames" in the navigation and sidebar, "Open Collab", and "Manage your
+    Frames". Turn it on only where the web client actually runs. The desktop
+    download, docs and API docs links are unaffected either way.
+    """
+
+    hub_domain: str = ""
+    """The domain the home page builds its links from: the web client at
+    ``collab.<domain>`` and Frames at ``frames.<domain>``.
+
+    Empty (the default) takes the issuer's host without its leading
+    ``keycloak.``, which is how the desktop client derives the hub address, so
+    a deployment configures nothing. Set it only where Keycloak lives
+    elsewhere.
+    """
+
     @field_validator(
         "client_id",
         "client_secret",
@@ -358,6 +408,10 @@ class WebConfig(BaseModel):
         "public_base_url",
         "admin_ui_dist",
         "admin_group",
+        "account_page_url",
+        "desktop_download_url",
+        "docs_url",
+        "hub_domain",
         mode="before",
     )
     @classmethod
@@ -373,6 +427,31 @@ class WebConfig(BaseModel):
         """
 
         return value.strip() if isinstance(value, str) else value
+
+    @field_validator("account_page_url", "desktop_download_url", "docs_url", mode="after")
+    @classmethod
+    def _check_link_url(cls, value: str, info: ValidationInfo) -> str:
+        # Checked whether or not the surface is enabled: a value that cannot
+        # be a link is a configuration error now, not when someone later
+        # sets web.client_id and every signed-in page starts carrying it.
+        if not value:
+            return value
+        reason = invalid_link_url_reason(value)
+        if reason:
+            raise ValueError(
+                f"web.{info.field_name} is unusable ({reason}), got {value!r}: set it to an"
+                " absolute https URL (http only on loopback), e.g. https://billing.example.com/account"
+            )
+        return value
+
+    @field_validator("hub_domain", mode="after")
+    @classmethod
+    def _check_hub_domain(cls, value: str) -> str:
+        # The home page writes it into hrefs as https://<label>.<domain>/, so
+        # anything beyond a bare host would let it steer the link elsewhere.
+        if value and not _HUB_DOMAIN.fullmatch(value):
+            raise ValueError(f"web.hub_domain must be a bare host name such as example.org, got {value!r}")
+        return value
 
     @property
     def enabled(self) -> bool:
@@ -706,6 +785,48 @@ class FramesInvitationsConfig(BaseModel):
     friction rather than assurance.
     """
 
+
+class FramesMembershipApiConfig(BaseModel):
+    """Which add-on services may read organization membership (issue #270).
+
+    The service-to-service API under ``/v1/membership`` tells add-on services
+    (for example usage control and a subscription manager) who belongs to each
+    organization and who owns it. It is **off unless ``client_ids`` names at
+    least one client**: nothing is mounted and nothing changes for a deployment
+    that has not opted in.
+
+    Each entry is the identity-provider client id of one add-on's own
+    client-credentials client. A caller is accepted only with an access token
+    whose ``azp`` is one of these *and* which carries the same id in Keycloak's
+    ``client_id`` claim (``clientId`` before Keycloak 25) -- a claim only the
+    client-credentials grant sets, so a person signing in through the same
+    client is not taken for the service. See ``docs/membership-api.md``.
+    """
+
+    client_ids: list[str] = Field(default_factory=list)
+
+    audience: str = ""
+    """The audience a service token must carry, when set. Empty skips the
+    audience check (signature, issuer, token type and the client checks above
+    still apply); set it, with an audience mapper on each add-on client, so a
+    token minted for some other resource server is not accepted here."""
+
+    @model_validator(mode="after")
+    def _validate(self) -> "FramesMembershipApiConfig":
+        for client_id in self.client_ids:
+            if not client_id or client_id != client_id.strip() or any(c.isspace() for c in client_id):
+                raise ValueError(
+                    f"frames.membership_api.client_ids entry {client_id!r} is blank or contains whitespace: "
+                    "a client id is matched exactly against the token's azp"
+                )
+        duplicates = {c for c in self.client_ids if self.client_ids.count(c) > 1}
+        if duplicates:
+            raise ValueError(f"frames.membership_api.client_ids lists {sorted(duplicates)} more than once")
+        if self.audience != self.audience.strip():
+            raise ValueError("frames.membership_api.audience has surrounding whitespace")
+        return self
+
+
 class FramesConfig(BaseModel):
     storage_backend: str = "local"
     s3: FramesS3Config = Field(default_factory=FramesS3Config)
@@ -719,6 +840,7 @@ class FramesConfig(BaseModel):
     service_access: FramesServiceAccessConfig = Field(default_factory=FramesServiceAccessConfig)
     model_access: ModelAccessConfig = Field(default_factory=ModelAccessConfig)
     invitations: FramesInvitationsConfig = Field(default_factory=FramesInvitationsConfig)
+    membership_api: FramesMembershipApiConfig = Field(default_factory=FramesMembershipApiConfig)
     mcp_session_manager_enabled: bool = True
 
 
@@ -800,11 +922,43 @@ class NotionConnectorConfig(BaseModel):
     request_timeout_seconds: float = 10.0
 
 
+class SharePointConnectorConfig(BaseModel):
+    # Keycloak broker token endpoint for the linked Microsoft identity (alias
+    # ``microsoft``). The same per-user brokering as GitHub: the Hub never holds
+    # the Entra client secret; Keycloak refreshes the ~1h Graph token itself.
+    broker_token_url: str = ""
+    api_base_url: str = "https://graph.microsoft.com/v1.0"
+    static_access_token: str = ""  # dev/CI only -- never in prod values
+    # Graph search and document conversion are slower than a plain REST read.
+    request_timeout_seconds: float = 15.0
+    # File downloads (and Office -> PDF conversion) get a longer budget than JSON.
+    download_timeout_seconds: float = 30.0
+    # Largest file the read route will download before extracting text. Larger
+    # files are reported as unsupported with their metadata, never fetched.
+    max_download_bytes: int = Field(default=25 * 1024 * 1024, ge=1)
+    # Text extraction runs in a separate worker process, one at a time. A parse
+    # that overruns this deadline is killed, and one that needs more memory
+    # than this ceiling fails inside the worker; either way the file is
+    # reported as unsupported and the API keeps serving. The ceiling must stay
+    # inside the pod's memory headroom (the chart's default limit is 512Mi).
+    extraction_timeout_seconds: float = 30.0
+    extraction_memory_limit_bytes: int = Field(default=256 * 1024 * 1024, ge=1)
+    # Document reads (PDF and Office) are admitted one at a time, from before
+    # the download to after the parse, so a waiting read holds no body. A read
+    # not admitted within this wait answers 503 with Retry-After.
+    extraction_wait_seconds: float = Field(default=10.0, ge=0)
+    # Search covers SharePoint document libraries. The user's personal OneDrive
+    # is reachable with the same scopes; it is excluded unless a hub opts in,
+    # so a daily digest never surfaces someone's private drafts by default.
+    include_personal_onedrive: bool = False
+
+
 class ConnectorsConfig(BaseModel):
     google: GoogleConnectorConfig = Field(default_factory=GoogleConnectorConfig)
     slack: SlackConnectorConfig = Field(default_factory=SlackConnectorConfig)
     github: GitHubConnectorConfig = Field(default_factory=GitHubConnectorConfig)
     notion: NotionConnectorConfig = Field(default_factory=NotionConnectorConfig)
+    sharepoint: SharePointConnectorConfig = Field(default_factory=SharePointConnectorConfig)
 
 
 class KeycloakUserDirectoryConfig(BaseModel):
@@ -915,8 +1069,8 @@ class CogServeConfig(BaseModel):
     accepts a registry credential only when its ``registry`` is exactly the
     authority it sent the exchange to, and treats anything else as a Hub that
     does not serve installs. The chart derives it from the API's host and
-    refuses a value naming another one; the API refuses one that disagrees
-    with ``web.public_base_url`` when that is set. It is
+    refuses a value naming another one. ``web.public_base_url`` may name
+    another host: the browser pages can live on the hub's root host. It is
     configuration rather than read from the request's ``Host`` header because
     it is handed to clients three ways -- the ``registry`` of an exchanged
     credential, the bearer ``realm`` of the challenge, and the host of every
@@ -939,9 +1093,7 @@ class CogServeConfig(BaseModel):
         default=300, ge=COGS_SERVE_TOKEN_TTL_MIN_SECONDS, le=COGS_SERVE_TOKEN_TTL_MAX_SECONDS
     )
     max_blob_bytes: int = Field(default=1024 * 1024 * 1024, ge=1)
-    max_blob_seconds: int = Field(
-        default=900, ge=COGS_SERVE_MAX_BLOB_SECONDS_MIN, le=COGS_SERVE_MAX_BLOB_SECONDS_MAX
-    )
+    max_blob_seconds: int = Field(default=900, ge=COGS_SERVE_MAX_BLOB_SECONDS_MIN, le=COGS_SERVE_MAX_BLOB_SECONDS_MAX)
 
     @field_validator("public_url", mode="before")
     @classmethod
@@ -1029,6 +1181,34 @@ class CogPublishConfig(BaseModel):
         for user in value:
             if value.count(user) > 1:
                 raise ValueError(f"cogs.publish.allowed_users lists {user!r} twice")
+        return cleaned
+
+
+class CogInstallConfig(BaseModel):
+    """Who may install Cogs on a hub that resolves no roles (issue #105). Nobody, by default.
+
+    Installing runs the Cog's ``resolve`` and ``check`` with the hub's model
+    key delivered. Where the hub resolves organizations from membership, the
+    organization's owners and the platform operators install, and nothing here
+    is needed. Under claims-sourced auth nobody has a role, so nobody installs
+    unless named in ``allowed_users`` -- user ids, as the Hub's ACL principal.
+    A named user installs whatever their role.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    allowed_users: list[str] = Field(default_factory=list)
+
+    @field_validator("allowed_users")
+    @classmethod
+    def _check_users(cls, value: list[str]) -> list[str]:
+        cleaned = [user.strip() for user in value]
+        if any(not user for user in cleaned):
+            raise ValueError("cogs.install.allowed_users entries must not be blank")
+        # As written, like the chart's uniqueItems: the two layers refuse the same lists.
+        for user in value:
+            if value.count(user) > 1:
+                raise ValueError(f"cogs.install.allowed_users lists {user!r} twice")
         return cleaned
 
 
@@ -1166,6 +1346,7 @@ class CogsConfig(BaseModel):
     catalog: CogCatalogConfig = Field(default_factory=CogCatalogConfig)
     serve: CogServeConfig = Field(default_factory=CogServeConfig)
     publish: CogPublishConfig = Field(default_factory=CogPublishConfig)
+    install: CogInstallConfig = Field(default_factory=CogInstallConfig)
 
     @field_validator("registry_sources", mode="before")
     @classmethod
@@ -1258,9 +1439,11 @@ appears: set in the environment or the chart, it stops startup; passed to
 instead of silently reading as off.
 """
 
-RETIRED_FEATURE_FLAGS: frozenset[str] = frozenset({
-    "cog_runs",  # the run API (/v1/runs) is always served since the hub ships the execution package
-})
+RETIRED_FEATURE_FLAGS: frozenset[str] = frozenset(
+    {
+        "cog_runs",  # the run API (/v1/runs) is always served since the hub ships the execution package
+    }
+)
 """Flags that have been removed but that deployments may still set.
 
 When a flag's feature ships, move its name here from :data:`FEATURE_FLAGS`.
@@ -1505,6 +1688,39 @@ def build_org_store(config: BaseConfig, pools: PostgresPools) -> OrgStore:
     return UnavailableOrgStore()
 
 
+def build_ended_web_sessions(config: BaseConfig, pools: PostgresPools):
+    """Where the web surface records ended realm sessions (openteams-ai/subscription-manager-pack#79).
+
+    The shared frames.postgres when there is one, so a back-channel logout any
+    replica hears reaches every replica; the table is ``collab_`` migration 18,
+    so there is no ``auto_migrate`` argument here. Without a database, in
+    memory: one replica, which is development, and the logout reaches the
+    process that heard it. Rows are pruned past the session lifetime, the
+    longest any cookie naming them can live.
+    """
+
+    from .web.ended_sessions import InMemoryEndedWebSessions, PostgresEndedWebSessions
+    from .web.surface import clamped_session_lifetime
+
+    # The lifetime the cookies are minted with, so no row is pruned while a
+    # cookie naming it can still verify.
+    lifetime = clamped_session_lifetime(config.web.session_lifetime_seconds)
+    url = config.frames.postgres.url
+    if url:
+        return PostgresEndedWebSessions(pools.database(url), lifetime)
+    # A warning, not a refusal: one replica without a database is a real
+    # development setup, and it works. Said at startup because on more than
+    # one replica it does not, and nothing else would say so.
+    logging.getLogger("frames_server.web").warning(
+        "web_ended_sessions_in_memory",
+        extra={
+            "reason": "frames.postgres.url is not set, so a logout reaches only the replica"
+            " that heard it; run one replica, or set frames.postgres.url"
+        },
+    )
+    return InMemoryEndedWebSessions(lifetime)
+
+
 def build_cog_catalog_store(config: BaseConfig, pools: PostgresPools) -> CogCatalogStore:
     """The Cog catalog (issue #84): the shared frames.postgres, else a store that refuses (503).
 
@@ -1668,15 +1884,8 @@ def build_cog_registry_serving(
         )
     serve = cogs.serve
     public_url = serve.public_url
-    web_url = config.web.public_base_url
-    if web_url and origin_authority(web_url) != serve.host:
-        # The one other place this deployment states its own external origin.
-        # Two answers means one is wrong, and a registry host that is not the
-        # API's host is one every client refuses.
-        raise RuntimeError(
-            "cogs.serve.public_url and web.public_base_url name different hosts: the Hub serves /v2/ on the "
-            "same origin as its API, and clients accept a registry credential only for that origin."
-        )
+    # web.public_base_url is not compared with public_url: the browser pages
+    # may be served on the hub's root host while /v2/ stays on the API's own.
     # Serving follows registry redirects on clients' behalf: keep signed
     # storage URLs out of the HTTP libraries' own logs. Process-wide, and
     # only here -- with serving off (indexing on or not) logging is untouched.
@@ -1897,8 +2106,9 @@ def preflight_collab_schema(config: BaseConfig, pools: PostgresPools) -> int | N
     tables a version check has nothing to protect, and once something does, the
     alternative to checking is a ``relation does not exist`` traceback from
     whichever authenticated request touched them first. Called by ``make_app``
-    only when membership resolution is on, and only when a shared Postgres URL
-    is configured — with neither, no ``collab_`` table is ever read.
+    when membership resolution is on or the web surface is (its ended sessions
+    are ``collab_`` version 18), and only when a shared Postgres URL is
+    configured — without one, no ``collab_`` table is ever read.
 
     Returns the applied version, ``None`` when the database was unreachable
     (not fatal, see :func:`~.frames.collab_schema.check_collab_schema_version`),

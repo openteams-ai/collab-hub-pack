@@ -38,9 +38,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .backends import DurabilityBackend, select_backend
+from .claims import key_component
 from .envelope import EnvelopeInvalid, ResultEnvelope
 from .gates import DEFAULT_APPROVERS, Gate, GateOutcome, envelope_digest, escalation_id
-from .intents import retry_ask
+from .intents import outcome_unknown_step, retry_ask
 from .lifecycle import BudgetExceeded, BudgetTracker, RunBudget
 from .locations import select_executor
 from .ops import (
@@ -91,18 +92,6 @@ def _payload_digest(payload: Any) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def _key_component(value: str) -> str:
-    """Percent-escape the key delimiter so idempotency keys are injective.
-
-    The key is ``{run_id}:{step}:{attempt}``; without escaping, ``run="a:b"
-    step="c"`` and ``run="a" step="b:c"`` collide. Escaping ``:`` (and ``%``, so
-    the escaping itself round-trips) keeps distinct (run, step) pairs distinct —
-    the contract the exactly-once claim in #1 is built on — while leaving keys
-    readable whenever the ids contain no ``:``.
-    """
-    return value.replace("%", "%25").replace(":", "%3A")
-
-
 class UsageUnavailable(ValueError):
     """A configured budget cannot be accounted for, or usage is malformed."""
 
@@ -120,6 +109,17 @@ def _recorded(envelope: ResultEnvelope) -> dict[str, Any]:
     if envelope.binding is not None:
         extra["binding"] = dict(envelope.binding)
     return extra
+
+
+def _bound_to(step: OpStep) -> dict[str, Any]:
+    """The install and the binding a step runs under, when it runs an installed Cog: on every event of the step,
+    so the Track names the binding that produced each result (ADR-0001 D8)."""
+    named: dict[str, Any] = {}
+    if step.install:
+        named["install"] = step.install
+    if step.binding:
+        named["binding_id"] = step.binding
+    return named
 
 
 def _validate_usage(raw: Any, budget: RunBudget | None) -> dict[str, Any] | None:
@@ -352,7 +352,7 @@ class LifecycleRunner(WorkflowEngine):
         record: dict[str, Any] = {
             "step": step.name, "attempt": attempt, "cog": step.cog, "digest": step.digest, "usage": usage,
             "frames": [{"id": frame.id, "digest": frame.digest} for frame in step.frames],
-            **_recorded(envelope), **result,
+            **_bound_to(step), **_recorded(envelope), **result,
         }
         if escalation is not None:
             record["escalation"] = escalation
@@ -363,7 +363,7 @@ class LifecycleRunner(WorkflowEngine):
         """A ``step_failed`` payload: the attempt, its key, the worker, the code and a bounded message."""
         record: dict[str, Any] = {
             "step": step.name, "attempt": attempt, "key": key, "cog": step.cog, "digest": step.digest,
-            "error": error, "message": _bound(message) or "",
+            "error": error, "message": _bound(message) or "", **_bound_to(step),
         }
         if envelope is not None:
             record.update(_recorded(envelope))
@@ -838,7 +838,10 @@ class LifecycleRunner(WorkflowEngine):
 
         Retry is for failed runs. Exhausted duration/token/cost budgets are not
         reset — the run machine allows it as a new budget epoch, which #4 builds —
-        so start a new run instead. A completed run has no incomplete steps, so
+        so start a new run instead. A run whose step ended ``outcome-unknown`` is
+        not retried either: its worker was lost between its side effect and its
+        result, so a person reconciles it (the claim store's ``reconcile``) before
+        anything acts on that step again. A completed run has no incomplete steps, so
         retrying it would only append a spurious `completed`; that is rejected
         (re-running finished work is a new Op, with its own run id). Unlike a
         crash-recovery resume (which reuses the same idempotency key so a durable
@@ -865,6 +868,12 @@ class LifecycleRunner(WorkflowEngine):
         if not RUN.accepts(state, "retry"):
             done = "completed" if state is RunState.COMPLETED else f"was {state.value}"
             raise ValueError(f"run {run_id!r} {done}; nothing to retry (start a new run instead)")
+        unknown = outcome_unknown_step(events)
+        if unknown is not None:
+            # The worker was lost between its side effect and its result: nothing may act again on
+            # that step until a person settles what happened, and a retry would.
+            raise ValueError(f"step {unknown!r} of run {run_id!r} ended outcome-unknown: its side effect may have "
+                             f"happened, so it is reconciled explicitly, not retried")
         op = self._submitted_definition(run_id, events)
         written: list[TrackEvent] = []
         still_asked = (lambda current: retry_ask(current) is not None) if asked else None
@@ -1017,9 +1026,10 @@ class LifecycleRunner(WorkflowEngine):
         run-scoped, handed to the worker for dedupe.
         """
         number = run.escalations.get(step.name, 0) + retries
-        instance = f"{_key_component(step.name)}:{number}"
-        attempt = Attempt(step=step, number=number, instance=instance, key=f"{_key_component(op.run_id)}:{instance}")
-        now.append("step_started", {"step": step.name, "cog": step.cog, "digest": step.digest, "attempt": number})
+        instance = f"{key_component(step.name)}:{number}"
+        attempt = Attempt(step=step, number=number, instance=instance, key=f"{key_component(op.run_id)}:{instance}")
+        now.append("step_started", {"step": step.name, "cog": step.cog, "digest": step.digest, "attempt": number,
+                                    **_bound_to(step)})
         return attempt
 
     @step_function
@@ -1032,7 +1042,7 @@ class LifecycleRunner(WorkflowEngine):
         if token_digest is not None:
             # Where the worker is, and the hash of its run token: the token itself is never recorded.
             now.append("worker_started", {
-                "step": step.name, "attempt": attempt.number, "instance": attempt.instance,
+                "step": step.name, "attempt": attempt.number, "instance": attempt.instance, **_bound_to(step),
                 **getattr(attempt.worker, "details", {}), "run_token_sha256": token_digest})
             attempt.started = True
         attempt.cog_worker = now.record(attempt.cog_worker.ready())

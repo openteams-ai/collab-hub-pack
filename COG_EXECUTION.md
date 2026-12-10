@@ -62,11 +62,11 @@ The first thing that runs end to end is the primary goal: **the hub launches Her
 | ~~Worker answers `{output, usage}`~~ — *the envelope landed in #120; `{"pause": true}` is still how a Cog pauses* | The result envelope; the **step's Gate** decides a pause, never the Cog | #2 comment, seam note |
 | One engine, durable only through Track replay a caller triggers | One **lifecycle runner**, with the durability engine absent (`none`) or plugged in (`dbos`, `temporal`) | #2 |
 | The executor is whichever class the caller constructs, and the only real one needs a cluster | An **agent location**, `local` or `remote`, chosen by configuration like the backend — and `local`, a child process, first | this plan |
-| At-least-once across pod replacement | A keyed claim, so a re-invoked step never repeats a side effect | #1 comment |
+| ~~At-least-once across pod replacement~~ — *the keyed claim landed in #104's first pull request* | A keyed claim, so a re-invoked step never repeats a side effect | #1 comment |
 | A step event's payload is the raw output; a failure is a class name | Binding identity per step, actor per gate decision, bounded failure records | #5 comment |
 | The Postgres Track creates its own tables | Hub tables through the `collab_schema` migration registry | #84, #42 |
-| The hub's resolver selects the model; the worker only ever gets `COG_ID` | Hub offers inventory, the Cog's `resolve` selects, hub records **and delivers** the binding | #3 comment |
-| A baked runner image | The installed Cog package running its own `serve` entry point | #1 comment |
+| ~~The hub's resolver selects the model; the worker only ever gets `COG_ID`~~ — *Phase 25: the hub offers the inventory, the Cog's `resolve` selects, the hub records and delivers the binding* | Hub offers inventory, the Cog's `resolve` selects, hub records **and delivers** the binding | #3 comment |
+| ~~A baked runner image~~ — *Phase 23: a `remote` worker pulls its artifact at its pinned digest and runs its own `serve`* | The installed Cog package running its own `serve` entry point | #1 comment |
 | `collab_hub_api` does not import `collab_hub_execution` | A run controller and a run API | #1 |
 | Nothing in the desktop calls a run API | Launch, watch and decide from Collab | apollo-desktop#690, #719 |
 | The hub has no model configuration | A minimal `models:` block, generalized by the inventory later | this plan |
@@ -256,10 +256,10 @@ Location and backend are independent: either location runs under any backend, an
 | `test.yaml` · `test-python-floor` | the API suite and `ruff check` on Python 3.13, beside `test` on 3.14 (Phase 1, done) |
 | `dev-env.yaml` · `level-1` (Linux, macOS) | a fake Op completes as a child process under `LOCATION=local`, and a killed controller leaves no worker behind — on macOS too, where process-tree teardown and pixi portability are the risk (9); the same across `make controller` and `make op` as two processes, the run ending `interrupted` when the controller is killed (11); a fake Cog launched over HTTP, listed and cancelled mid-step (12); a fake Cog reserves and commits its claim over HTTP (16); a Gate escalates and a decision advances it over HTTP, and a retry across a controller restart is answered by the claim (17); fake Cogs that break policy or grounding escalate with findings (27); the CLI reports an unauthenticated session and the empty catalog (6), launches a fake Cog and terminates it (15), then submits a fake Op, watches it and decides its Gate, with the documented exit codes (18) |
 | `dev-env.yaml` · `levels-2-3` | the Track schema comes only from migrations (5); two controllers never both start one run (11); a member without an approver role is refused (17); on `dbos`, a killed controller resumes the run, including one waiting at a Gate (26); a run with no bearer in flight reads a fake connector, and a revoked grant fails the next run (29); `collab-hub login` against the realm, with `whoami` naming the `dev` user (6) |
-| `dev-env.yaml` · `level-4-render` | the controller Deployment and a Role limited to materialized kinds render, and the API ServiceAccount has no workload verbs (21); a worker Pod pulls a digest in an init container (22) and carries an egress NetworkPolicy (28) |
+| `dev-env.yaml` · `level-4-render`, `lint.yaml` · render tests | the controller Deployment and a Role limited to materialized kinds render, and the API ServiceAccount has no workload verbs (22); the worker Deployment the rendered controller makes pulls a digest in an init container (23) and carries an egress NetworkPolicy (28) |
 | `test-execution.yaml` | every (state, event) pair of the four state machines, and their agreement with `states.md` (3); the lifecycle and durability suites (8), the location suite (9), the claim conformance suite against SQLite and Postgres (16), budgets (25), `dbos` on SQLite (26), and Temporal through the Temporal CLI's `temporal server start-dev` rather than a cluster image (32) |
 | `test-hermes.yaml` (path-gated, new) | the Hermes harness Cog through the local executor on Linux, against the stdlib fake model — it downloads Hermes' environment, so it stays out of `dev-env.yaml` (14) |
-| `test-execution-e2e.yaml` (kind, path-gated) | the location suite against `remote` (21), materialization of a published fake Cog by digest (22), installing one and running it once (23), a worker configured from its delivered binding (24), and a denied egress connection recorded on the Track on a policy-enforcing CNI (28) |
+| `test-execution-e2e.yaml` (kind, path-gated) | the location suite against `remote` (21), materialization of a published fake Cog by digest and a second run that finds its environment in the cache (23), installing one and running it once (24), a worker configured from its delivered binding (25), and a denied egress connection recorded on the Track on a policy-enforcing CNI (28) |
 
 **The document map** — which reference document each phase keeps current:
 
@@ -311,15 +311,15 @@ The open phases are tracked as workstream issues since 2026-10-26, one per piece
 | 14 | #107 | Add a Worker SDK with Harness adapters, ACP first | `feat/cog-worker-sdk` | 2, 9 | M | merged, #224, with Phase 15 |
 | 15 | #108 | Publish a Hermes harness Cog, launched by the hub as a local process | `feat/cog-worker-sdk` | 9, 12, 14 | M | merged, #224, with Phase 14 |
 | 16 | #103, with Phases 18 and 19 | Launch, list and terminate Cogs from the `collab-hub` CLI | `feat/cli-launch` | 6, 10, 12 | S | merged, #251, with Phases 18 and 19 |
-| 17 | #104, with Phase 27 | Never repeat a completed side effect when a step is invoked again | `feat/cog-keyed-claim` | 8, 11, 14 | M | not started |
+| 17 | #104, with Phase 27 | Never repeat a completed side effect when a step is invoked again | `feat/cog-durable-runs-104` | 8, 11, 14 | M | in review, with #104's first pull request |
 | 18 | #103, with Phases 16 and 19 | The hub run API: Frames, payloads, decisions and retry | `feat/cog-run-api` | 12, 15, 17 | M | merged, #251, with Phases 16 and 19 |
 | 19 | #103, with Phases 16 and 18 | Decide, read and retry runs from the `collab-hub` CLI | `feat/cli-runs` | 16, 18 | S | merged, #251, with Phases 16 and 18 |
 | 20 | apollo-desktop#825 | Launch and watch hub runs from the desktop | `feat/hub-run-client-690` | 12, 18 | M | not started |
 | 21 | apollo-desktop#719 | Let a human approve, reject, or send back a paused step from the desktop | `feat/run-view-gate-decisions-719` | 4, 20 | M | not started |
 | 22 | #6, with #223 and #165 folded in | The remote location: Cog workers in pods, and least-privilege RBAC for the controller | `feat/cog-remote-location-6` | 9, 11 | M | merged, #252 |
-| 23 | #105, with Phases 24 and 25 | Materialize a Cog worker from its published artifact, running its own `serve` | `feat/cog-materialize-serve` | 15, 22 | L | not started |
-| 24 | #105, with Phases 23 and 25 | Install and uninstall a Cog by digest | `feat/cog-install-by-digest` | 12, 23 | M | not started |
-| 25 | #105, with Phases 23 and 24 | Resolve a Cog's model binding into its worker's connection config | `feat/cog-model-binding-3` | 24 | M | not started |
+| 23 | #105, with Phases 24 and 25 | Materialize a Cog worker from its published artifact, running its own `serve` | `feat/cog-materialize-install-resolve-105` | 15, 22 | L | in review, with Phases 24 and 25 |
+| 24 | #105, with Phases 23 and 25 | Install and uninstall a Cog by digest | `feat/cog-materialize-install-resolve-105` | 12, 23 | M | in review, with Phases 23 and 25 |
+| 25 | #105, with Phases 23 and 24 | Resolve a Cog's model binding into its worker's connection config | `feat/cog-materialize-install-resolve-105` | 24 | M | in review, with Phases 23 and 24 |
 | 26 | #4 | Enforce time and cost limits on every Cog run, and clean up idle workers | `feat/cog-budgets-warm-workers-4` | 8, 25 | M | not started |
 | 27 | #104, with Phase 17 | Add a DBOS durability backend so a restart does not lose a run | `feat/cog-durability-dbos` | 8, 11, 17 | L | not started |
 | 28 | #9 | Check Cog outputs with Guards, not just schema | `feat/cog-guards-9` | 4, 5, 8 | M | not started |
@@ -739,7 +739,7 @@ The three things a user first asks of a Cog hub, from a terminal: list the Cogs,
 - [x] Exit codes distinguish completed, failed, `interrupted`, waiting at a Gate and cancelled, and every command has `--json`.
 
 #### Phase 17 — No repeated side effects: the keyed claim
-**Issue** #104, with Phase 27 (was #102) · **Branch** `feat/cog-keyed-claim` · **Depends on** Phases 8, 11, 14 · **Size** M
+**Issue** #104, with Phase 27 (was #102) · **Branch** `feat/cog-durable-runs-104` · **Depends on** Phases 8, 11, 14 · **Size** M · **Status** in review, #104's first pull request
 
 A step can be invoked again after it already acted: a durable backend resuming after a crash, or someone retrying an interrupted `none` run. Neither may repeat a side effect.
 
@@ -747,20 +747,20 @@ A step can be invoked again after it already acted: a durable backend resuming a
 - Every interaction carries an idempotency key, stable for one step attempt.
 - A durable **keyed claim** store on the hub, with two states. A worker *reserves* the key before it acts and *commits* the envelope after; a replay of a committed key returns the envelope without acting. A replay that finds a key reserved but never committed — the worker died between the side effect and its result — must not act again: the step fails as `outcome-unknown`, and only a person, or an entry point the Cog declares idempotent, resolves it. The claim narrows the crash window to the reserve-to-commit gap and makes it visible; it does not pretend to close it.
 - **Two stores, both first-class**: SQLite for level 1 and the desktop, Postgres for the hub, behind one protocol and one suite — the same shape Phase 5 gives the Track, and what keeps level 1 free of containers.
-- **A worker-facing transport**, since the worker is a separate process even at level 1: `POST /v1/claims/{key}/reserve` and `/commit`, and `GET /v1/claims/{key}`, served by the API process, authorized by Phase 9's run token — which the API verifies against the hash the controller recorded, never by asking the controller — and scoped to that run's own keys, so a worker can neither read nor commit another run's. Phase 29's "claim endpoint" is this one, and Phase 14's SDK is its client.
+- **A worker-facing transport**, since the worker is a separate process even at level 1: `POST /v1/claims/reserve`, `/commit` and `/release`, and `GET /v1/claims?key=`, the key in the body or the query so any step name fits, served by the API process, authorized by Phase 9's run token — which the API verifies against the hash the controller recorded, never by asking the controller — and scoped to that worker's own step attempt's key, so a worker can neither read nor commit another step's, another attempt's or another run's. Phase 29's "claim endpoint" is this one, and Phase 14's SDK is its client.
 - The claim contract documented for workers; the reference worker implements it, and the Worker SDK (Phase 14) gains the claim client, so every adapter — Hermes' included — honours it with no change to its Cog.
 - The lifecycle suite gains "retry of an interrupted run does not repeat a completed side effect"; the durability suite gains "a worker replaced after reserving, before committing" (the step ends `outcome-unknown`, nothing acts twice) and "a worker replaced after committing, before the step was recorded" (the envelope is returned). A **claim conformance suite** runs reserve, commit, replay of a committed key, replay of a reserved-but-uncommitted key, and expiry, against SQLite and Postgres alike.
 
-*Dev and CI* — at level 1 the SQLite claim store sits beside the SQLite Track in `dev/.local/`, so a fake Cog running as a child process (Phase 9) reserves and commits over HTTP with no container; the `fake-cog` compose service joins the `fakes` profile at level 2. CI: the claim conformance suite runs in `test-execution.yaml` against both stores, and `level-1` asserts a fake Cog child process reserves and commits its key over HTTP with the run token the controller minted, and is refused another run's key. Replaying a claim across a controller restart needs the run API's retry, so it is asserted in Phase 18. *Docs* — `op-cog-seam.md` gains the claim contract; `frames-operations.md` lists the claims table and how long claims are kept.
+*Dev and CI* — at level 1 the SQLite claim store sits in the SQLite Track's file in `dev/.local/`, so a fake Cog running as a child process (Phase 9) reserves and commits over HTTP with no container; at level 2 the same child processes claim against `make api-pg`, so no compose service is needed. CI: the claim conformance suite runs in `test-execution.yaml` against both stores, and `level-1` asserts a fake Cog child process reserves and commits its key over HTTP with the run token the controller minted, and that the retry of a run whose worker was killed after reserving ends `outcome-unknown` and is refused a second retry; that a token reaches its own step attempt's key and no other is the API suite's (`test_claims_api.py`). The committed-then-interrupted replay runs in the lifecycle and durability suites, with a real worker process in `test_keyed_claim.py`. *Docs* — `op-cog-seam.md` gains the claim contract; `frames-operations.md` lists the claims table and how long claims are kept.
 
 *Acceptance*
-- [ ] Re-invoking a step whose side effect already happened returns the recorded envelope and does not act again, under `none` retry.
-- [ ] A worker replaced between reserving a key and committing its envelope leaves the step `outcome-unknown`; nothing acts twice.
-- [ ] Both claim stores pass the claim conformance suite, and a run token reaches only its own run's keys.
-- [ ] The claim contract is documented and implemented by the reference worker and the Worker SDK.
+- [x] Re-invoking a step whose side effect already happened returns the recorded envelope and does not act again, under `none` retry.
+- [x] A worker replaced between reserving a key and committing its envelope leaves the step `outcome-unknown`; nothing acts twice.
+- [x] Both claim stores pass the claim conformance suite, and a run token reaches only its own run's keys.
+- [x] The claim contract is documented and implemented by the reference worker and the Worker SDK.
 
 #### Phase 18 — The hub run API: Frames, payloads, decisions and retry
-**Issue** #103, closes it · **Branch** `feat/cog-run-api-103` · **Depends on** Phases 12, 15, 17 · **Size** M · **Status** merged, #251, with Phases 16 and 19; the claim's part of retry (the `outcome-unknown` step) lands with Phase 17 in #104
+**Issue** #103, closes it · **Branch** `feat/cog-run-api-103` · **Depends on** Phases 12, 15, 17 · **Size** M · **Status** merged, #251, with Phases 16 and 19; the claim's part of retry (the `outcome-unknown` step, refused by `POST .../retry` until a person reconciles it) landed with Phase 17 in #104's first pull request
 
 The rest of the run API: a step grounded in Frames, its output read back, its Gate decided, and a run retried without repeating a side effect.
 
@@ -835,7 +835,7 @@ Needs only the run API, Phases 12 and 18, so it lands before the worker becomes 
 The same runner, backend and Cog; the worker becomes a pod. Then the rest of the lifecycle a production hub needs: the artifact, install, the Cog's own `resolve`, budgets.
 
 #### Phase 22 — The `remote` location: workers in pods, and least-privilege RBAC
-**Issue** #6 · **Branch** `feat/cog-remote-location-6` · **Depends on** Phases 9, 11 · **Size** M · **Status** in review, #252, on Phase 18's #251
+**Issue** #6 · **Branch** `feat/cog-remote-location-6` · **Depends on** Phases 9, 11 · **Size** M · **Status** merged, #252; the workers' namespace, #253, merged #281
 
 Same runner, same `none`, same Hermes Cog — the worker becomes a pod. The only identity able to create workloads is the controller, never the public API.
 
@@ -844,6 +844,7 @@ Same runner, same `none`, same Hermes Cog — the worker becomes a pod. The only
 - It passes Phase 9's location conformance suite, whose controller-death case is written per location rather than one rule for both — the way the durability suite already differs per backend. `local`: the worker dies with its controller, because Phase 9's launcher kills it when the controller's pipe closes. `remote`: the pod survives the controller, and the next controller start reaps it; the suite asserts the reap, and that no run advances and no claim is acted on in between. Neither location leaves a worker serving an orphaned run indefinitely, and orphan cleanup and claim reconciliation both precede any retry that could act again.
 - The controller's id in the chart is stable across its restarts, and a run whose owner's id never starts again is ended by a live controller (#223), so a replaced pod leaves no run waiting on an id that is gone.
 - Chart: the controller moves out of the API's pod (Phase 13) into a Deployment of its own, with a ServiceAccount and a namespace-scoped Role and RoleBinding for the controller only, over the kinds actually materialized and the verbs used; `values.yaml` and `values.schema.json` change together; the API pod holds no workload permissions; `automountServiceAccountToken: false` on workers.
+- A namespace of the workers' own (#253): the chart makes `runs.controller.workerNamespace` (or is pointed at one), the Role and RoleBinding are there and `--namespace` names it, so the controller's identity holds nothing in the release namespace, the hub's Secrets included; each worker's NetworkPolicy admits the controller's pods from the release namespace (`--allow-ingress-from-namespace`). The render test asserts the identity holds no grant in the release namespace; the kind E2E runs the driver in one namespace and its workers in another.
 - The run token and the binding reach the pod the way they reach a child process — environment and a mounted file — so the SDK does not know its location.
 - That reap is the `remote` half of Phase 11's start-up sweep; a `local` worker seldom needs it, the launcher having killed it, and the pid record covers a survivor.
 
@@ -856,65 +857,64 @@ Same runner, same `none`, same Hermes Cog — the worker becomes a pod. The only
 - [x] `remote` passes the location conformance suite, including its own controller-death expectation: the pod is reaped on the next controller start, and nothing advances or acts on a claim in between.
 
 #### Phase 23 — Workers run the Cog's own `serve`, from its artifact
-**Issue** #105 · **Branch** `feat/cog-materialize-serve` · **Depends on** Phases 15, 22, and the catalog (#84, #85), which has landed · **Size** L
+**Issue** #105 · **Branch** `feat/cog-materialize-install-resolve-105`, one pull request with Phases 24 and 25 · **Depends on** Phases 15, 22, and the catalog (#84, #85), which has landed · **Size** L · **Status** in review
 
 The materialize half of install-versus-materialize: a worker is the Cog package, not a shared image. `local` already runs the package from a directory (Phase 9); this gives `remote` the same package, pulled from its artifact.
 
 *In scope*
-- An init container runs `nebi pull <reference>` into an `emptyDir`; the main container runs the package's declared `serve` task in its own pixi environment. The hub supplies no harness, model client or runtime.
-- The executor takes a pinned `<host>/<repo>@<digest>` reference; until Phase 24, the controller is handed one directly.
-- An environment cache keyed by the `pixi.lock` digest, so a second run does not re-solve. Part of the phase, not a later optimization.
-- The chart stops using the baked runner image; tests keep it.
+- A step whose `cog` is a pinned `<host>/<repo>@<digest>` reference is materialized from its artifact. At `remote`, an init container of the hub's image runs the execution package's own puller (`python -m collab_hub_execution.artifacts materialize`, a synchronous OCI client on httpx: the manifest verified against the digest, every blob against its own, the distribution token flow against the hub's `/v2/` or any registry) into the worker's cache volume, and the main container runs the package's declared `serve` task there with pixi, `--locked`. The hub image ships pixi and the puller, no Cog, no harness, no model client. `nebi pull` produces the same files; the image ships no `nebi`, and the puller is what the pod runs. At `local`, the same reference is pulled into a cache under the controller's work directory and served from there.
+- The cache is scoped by the organization that installed the Cog (`<scope>`: the SHA-256 of its id, or `no-org` for an install of none). The package lands under `packages/<scope>/<artifact digest>/`, so no two artifacts share a package, and a package found in the cache is verified file for file against the manifest before it is trusted; the environment is the lock's within the scope, `envs/<scope>/<lock digest>/`, which the package's `.pixi` links to, so the next materialization of any of that organization's artifacts with that lock finds the environment built and solves nothing, with pixi's home and package cache under that directory. The Cog's container mounts its package read-only and its lock's environment directory alone writable. No two organizations share a directory, even with the same lock: a `pixi.lock` is public in any published artifact, and the environment is writable to the Cog. On a hub the cache is a claim of the workers' namespace every worker pod mounts (`runs.controller.worker.cacheClaim`), which an uninstall evicts from through a pod of that namespace; each pod has an `emptyDir` of its own otherwise.
+- The chart's `remote` location gives the API no package directory: a run names an installed Cog. The packages the image ships stay for the `local` location, and tests keep the image path.
 
-*Dev and CI* — an optional `registry` compose profile with `make cog-publish COG=` for a fake Cog bundle and for `cogs/hermes`, and a `publish-cogs.yaml` workflow that publishes `cogs/*` with Nebi to the registry the catalog indexes, on a tag; level 1 keeps Phase 9's directory source, and CI enumerates the `registry` profile through #83's `static` source instead of the catalog. CI: `level-4-render` asserts the worker's init container pulls a digest; `test-execution-e2e.yaml` materializes a published fake Cog by digest. *Docs* — `op-cog-seam.md` describes materialization as implemented; the chart values for the cache and the pull.
+*Dev and CI* — a `registry` compose profile (`make registry`, an OCI registry on `127.0.0.1:5050`) and `make api-registry`, level 2 with that registry indexed as a `static` source; `make cog-publish COG=` publishes a fake Cog, `hello` or `cogs/hermes` to it with the execution package's publisher, which produces the artifact `nebi publish` produces; `make controller` pulls from it over plain HTTP. `publish-cogs.yaml` publishes `cogs/*` to GHCR on a tag, pinning the worker SDK at the commit and locking again. CI: `lint.yaml`'s render tests build the worker Deployment the rendered controller would make and assert its init container pulls a digest (`scripts/worker_pod_render_check.py`); `test-execution-e2e.yaml` publishes a fake Cog to a registry in the kind cluster, materializes it by digest on a shared cache claim, and asserts the second run's init container found the package in the cache. *Docs* — `op-cog-seam.md` describes materialization as implemented; `runs.md` the artifact, the cache and the pull; the chart values.
 
 *Acceptance*
-- [ ] A published fake Cog, referenced by digest, materializes a worker running its own `serve`.
-- [ ] Context comes from the artifact at the pinned digest; nothing is baked into a shared image.
-- [ ] A second run on the same `pixi.lock` does not solve the environment again.
-- [ ] The Hermes Cog from Phase 15, published to the registry, completes an Op step in a pod with no change to the Cog.
+- [x] A published fake Cog, referenced by digest, materializes a worker running its own `serve`.
+- [x] Context comes from the artifact at the pinned digest; nothing is baked into a shared image.
+- [x] A second run on the same `pixi.lock` does not solve the environment again.
+- [ ] The Hermes Cog from Phase 15, published to the registry, completes an Op step in a pod with no change to the Cog. (The Cog gained its `COG.md` and `[tool.cog]` profile, so the catalog indexes it and the hub installs it; `publish-cogs.yaml` publishes it; the pod run waits on a kind run with the hub, which no workflow runs.)
 
 *Risk* — solving a pixi environment at pod start is slow; the cache is what makes this usable.
 
 #### Phase 24 — Install and uninstall a Cog by digest
-**Issue** #105, with Phases 23 and 25 (was #106) · **Branch** `feat/cog-install-by-digest` · **Depends on** Phases 12, 23 · **Size** M
+**Issue** #105, with Phases 23 and 25 (was #106) · **Branch** `feat/cog-materialize-install-resolve-105`, one pull request with Phases 23 and 25 · **Depends on** Phases 12, 23 · **Size** M · **Status** in review
 
 Pinning a Cog and proving it works happens once, not on every run.
 
 *In scope*
-- `POST /v1/cogs/installs` pins `<host>/<repo>@<digest>` from the catalog and records the card. An install moves through **fetched → bound → invokable**, in that order, because a Cog's `check` may probe what its binding gives it — a context Cog's `check` that asks its model for health cannot pass before resolution has chosen that model. So: fetch and provision the environment; resolve against the hub's inventory and admit the binding (Phase 25; until then the controller's `models:` stopgap supplies it); *then* run `check` through Phase 23's materialization with that binding delivered. A failing check leaves the install `bound`, not invokable, and says which step failed. `GET` shows the state, so a Cog stuck before `invokable` is visible rather than silently absent.
-- `GET /v1/cogs/installs`; `DELETE /v1/cogs/installs/{id}` removes the install and every runtime resource it created — Phase 26 extends that to its warm pool.
-- `POST /v1/runs` gains the "run one installed Cog once" form: a bundled op on an installed digest. A run on a digest that is not installed is refused.
-- `collab-hub cog install|uninstall` join the CLI's `cog` group (Phase 6), so an install is reachable from a terminal as well as from Collab.
+- `POST /v1/cogs/installs` pins a catalog Cog by its id (the newest version, or a `digest`) or by its pinned reference, records its card, and answers 202 with the install, `published`. The API records the ask in the install store beside the Track (migration 19, `collab_cog_installs` and the install's own event log) and reads state from it; the run controller, which alone constructs an executor, takes the install (`installer.Installer`) through **fetched → bound → invokable**, in that order, because a Cog's `check` may probe what its binding gives it: fetch reads the artifact at its digest through the registry (the manifest verified, the lock named, the `serve` task found); bind offers the inventory to the Cog's own `resolve` and admits the binding (Phase 25); check materializes a worker with that binding delivered and invokes the Cog's `check` when its card declares one, readiness alone otherwise. A failing check leaves the install `bound`, not invokable, and `GET` says which step failed (`failed_step`: `materialize` or `check`) and why; a binding the hub cannot admit leaves it `fetched` with the reason. One live install of a digest per organization.
+- `GET /v1/cogs/installs` and `GET /v1/cogs/installs/{id}`, with the install's events; `DELETE /v1/cogs/installs/{id}` asks for its removal, and the controller sweeps every workload of the install, evicts its package from its organization's part of the cache (unless another live install of the organization holds the same artifact), and the environment of its lock there when no other live install of the organization shares it, and records it `uninstalled`. An install removed before anything was fetched goes from `PUBLISHED` to `UNINSTALLED` directly, a transition the install machine gained. Installing and removing take the organization's owner role, or the platform operator's, where the hub resolves memberships, or a user `cogs.install.allowedUsers` names; on a hub without roles only the named users install, and nobody by default. Each record is guarded by the state it moves from, so two controllers never write over each other; an install a controller did not finish is resumed on its next start from the recorded state, and taken over by a live controller once its id is no longer held.
+- `POST /v1/runs` gains the run-one-installed-Cog form: `cog` (a pinned reference, a digest or an install id), `entry_point`, `input`, `gate` and `frames`, a one-step Op named after the Cog. A step's `cog` may name an installed Cog the same way beside packages; a Cog that is not installed is refused with 422, one installed but not invokable with 409 naming its install and the step that failed. The step carries its `install` and its `binding` id, and `GET /v1/runs/launchable` lists the organization's invokable installs by reference.
+- `collab-hub cog install COG [--wait]`, `cog installs`, `cog show-install ID` and `cog uninstall ID [--wait]`; `cog launch` takes a reference, a digest or an install id and uses the run-one form.
 
-*Dev and CI* — `make cog-install COG=` installs from the `registry` profile at level 2, or from Phase 9's directory source at level 1; `test-execution-e2e.yaml` installs a published fake Cog and runs it once. *Docs* — the protection map gains `/v1/cogs/**`; `runs.md` gains installing, uninstalling and running a Cog once.
+*Dev and CI* — `make cog-install COG=` installs from the `registry` profile at level 2 (`make api-registry`), or a package of the directory source at level 1 (`PACKAGE=1`), and waits until the controller has made it invokable; `test-execution-e2e.yaml` installs the published fake Cog and runs it once. *Docs* — the protection map gains `/v1/cogs/installs/**`; `runs.md` gains installing, uninstalling and running a Cog once; `cli/README.md` the commands.
 
 *Acceptance*
-- [ ] Installing a context Cog makes it invokable with no hand-authored per-Cog deployment.
-- [ ] A Cog whose `check` fails stays `bound`, is not invokable, and says which step failed.
-- [ ] A context Cog with no prior binding and no default model server installs from the host's model configuration alone: it is bound before its `check` runs, and the `check` sees that binding.
-- [ ] Uninstall removes every runtime resource the install created.
+- [x] Installing a context Cog makes it invokable with no hand-authored per-Cog deployment.
+- [x] A Cog whose `check` fails stays `bound`, is not invokable, and says which step failed.
+- [x] A context Cog with no prior binding and no default model server installs from the host's model configuration alone: it is bound before its `check` runs, and the `check` sees that binding.
+- [x] Uninstall removes every runtime resource the install created.
 
 #### Phase 25 — Model binding: inventory, the Cog's `resolve`, delivery
-**Issue** #105, with Phases 23 and 24 (was #3) · **Branch** `feat/cog-model-binding-3` · **Depends on** Phase 24 · **Size** M
+**Issue** #105, with Phases 23 and 24 (was #3) · **Branch** `feat/cog-materialize-install-resolve-105`, one pull request with Phases 23 and 24 · **Depends on** Phase 24 · **Size** M · **Status** in review
 
-The hub offers, the Cog selects, the hub records and delivers — so the hub does not grow a parallel resolver (#3 thread). Since Phase 11 the controller has written the binding file from the hub's `models:` block, and Phase 14's SDK has read it; this phase retires that stopgap: the Cog's `resolve` becomes the producer, and the file the worker reads does not change.
+The hub offers, the Cog selects, the hub records and delivers — so the hub does not grow a parallel resolver (#3 thread). Since Phase 11 the controller has written the binding from the hub's `models:` block, and Phase 14's SDK has read it; this phase makes the Cog's `resolve` the producer for every installed Cog, and the file the worker reads does not change. The block's `[cogs]` table still binds a development package run by name.
 
 *In scope*
-- A satisfier **inventory** generated from the hub's model configuration: one descriptor model Cog per served model, carrying endpoint, model id, transport, locality, `auth_ref`, and its context window and maximum output tokens, which the binding passes on so a harness sizes its turns from them.
-- Resolution invokes the installed Cog's `resolve` lifecycle entry point with that inventory, and the hub records the **binding record**. `DeclaredCapabilityResolver` becomes a test double.
-- The binding is delivered to the worker as a mounted file plus environment; secrets arrive by reference. A check refuses literal secrets in manifests and bindings.
-- The binding id appears on every step event and in the envelope's `binding`.
-- A plug point for #10: the inventory is filtered before `resolve` sees it. No filter is implemented here.
-- The install sequence Phase 24 defines does not change: fetch and provision, bind, then `check`. This phase replaces what supplies the binding at the bind step — the Cog's own `resolve` over the inventory, instead of the controller's `models:` stopgap — so a Cog's `check` still runs against a real binding.
-- Resolution covers `requires: harness` as it covers models: the inventory lists the installed harness Cogs, the Cog's `resolve` selects one, and the binding names it — which is when a context Cog first resolves to the Hermes Cog of Phase 15.
+- The satisfier **inventory** (`binding.inventory`): one descriptor per served model in the `models:` block (`id`, `kind`, `provides`, `endpoint`, `model`, `transport`, `locality`, `auth_ref`, `context_window`, `max_output_tokens`; the block gained `locality`), plus one per harness Cog the organization has installed and invokable, by its pinned reference. No credential's value is in it.
+- Resolution invokes the installed Cog's `resolve` entry point on a worker materialized without a binding, with `{requires, inventory}`, and records what it answered (`{selections: {capability: satisfier id}}`) as the **binding record** (`BindingRecord`: an id, the model and the harness selected, the inventory's digest, the selections). The worker SDK answers `resolve` for every Cog built on it, selecting the first satisfier of each requirement that its locality and its named Cogs admit; a Cog registers its own to replace it. `DeclaredCapabilityResolver` is a test double (`execution/tests/resolver_double.py`).
+- The binding is delivered to every worker of the Cog as a mounted file (`binding.json`, named by `COLLAB_BINDING_FILE`: at `remote` from the worker's own Secret, under `/etc/collab-hub/binding`; at `local` beside the run's output, `0600`) plus environment: the key the model names by `auth_ref` is resolved by the controller as the worker starts and enters `COLLAB_MODEL_API_KEY` of that worker alone. `refuse_literal_secrets` refuses a credential's value in a manifest, a binding or the models block (`auth_ref` is `env:NAME`, the only kind).
+- The binding id is on every event of the step (`step_started`, `worker_started`, `step_completed`, `step_failed`: `binding_id`, with `install`) and in the envelope's `binding` (`id`, and the `harness` selected), which the SDK reads from the file.
+- The plug point for #10: `InventoryFilter`, between the inventory and `resolve`, given the satisfiers and the install being bound; `no_filter` is the only one built.
+- The install sequence of Phase 24 is unchanged; what supplies the binding at its bind step is the Cog's `resolve`. A key the controller cannot find refuses the binding there, so a `check` never runs against a binding that could not be delivered.
+- `requires: harness` resolves like a model: the inventory lists the installed harness Cogs, the Cog's `resolve` selects one, and the binding names it by reference, which is when a context Cog first resolves to the Hermes Cog of Phase 15 (which gained its catalog profile, `kind: harness`, in this PR).
 
-*Dev and CI* — Phase 14's stdlib fake model joins the `fakes` compose profile as `fake-model`, and the dev model configuration generates the inventory from it; `test-execution-e2e.yaml` asserts a worker's connection comes only from its delivered binding. *Docs* — `op-cog-seam.md` gains binding delivery; `values-example.yaml` shows the model configuration; `docs/cog-execution/sensitivity.md` names the inventory filter as #10's plug point.
+*Dev and CI* — the stdlib fake model joins the `fakes` compose profile as `fake-model`, and `make models` writes the block the inventory is generated from, with its `locality`; `test-execution-e2e.yaml` asserts the worker's model endpoint, id and key reach it through the delivered binding alone and that no key is on the Track, in a manifest or in the binding. *Docs* — `op-cog-seam.md` gains binding delivery; `values-example.yaml` shows the model configuration; `docs/cog-execution/sensitivity.md` names the inventory filter as #10's plug point.
 
 *Acceptance*
-- [ ] A worker is configured from its delivered binding alone: no model-connection value is baked into the Cog package, the image or the Deployment spec.
-- [ ] Re-pointing the bound model Cog changes the next run's endpoint with no other change.
-- [ ] Credentials appear only by reference in manifests, bindings and the Track.
+- [x] A worker is configured from its delivered binding alone: no model-connection value is baked into the Cog package, the image or the Deployment spec.
+- [ ] Re-pointing the bound model Cog changes the next run's endpoint with no other change. (A changed `models:` block changes what the next install's `resolve` sees; an existing install keeps the record its `resolve` produced, so re-pointing is an install again. Re-binding an install in place is not built.)
+- [x] Credentials appear only by reference in manifests, bindings and the Track.
 
 #### Phase 26 — Budgets enforced, warm workers, idle teardown
 **Issue** #4 · **Branch** `feat/cog-budgets-warm-workers-4` · **Depends on** Phases 8, 25 · **Size** M
@@ -1252,9 +1252,9 @@ sequenceDiagram
   Exec->>W: the launcher spawns serve in its own process group<br/>run token in the environment, binding file from models:
   Exec->>W: GET /healthz until ready
   Ctl->>W: POST /invoke (task, idempotency key, run token)
-  W->>API: POST /v1/claims/{key}/reserve (run token)
+  W->>API: POST /v1/claims/reserve {key} (run token)
   W->>Model: the Harness adapter drives hermes acp, which calls the model
-  W->>API: POST /v1/claims/{key}/commit (envelope)
+  W->>API: POST /v1/claims/commit {key, envelope}
   W-->>Ctl: envelope
   Ctl->>Store: step_completed (binding, problems, usage, payload reference)
   opt the step's Gate escalates
@@ -1302,9 +1302,9 @@ sequenceDiagram
   Exec->>Pod: Deployment, Service, ingress and egress NetworkPolicy<br/>init container: nebi pull, then serve
   Exec->>Pod: GET /healthz until ready
   Ctl->>Pod: POST /invoke (task, idempotency key, run token verified by the SDK)
-  Pod->>API: POST /v1/claims/{key}/reserve (run token)
+  Pod->>API: POST /v1/claims/reserve {key} (run token)
   Pod->>GW: model call over the internal Service, the only egress the policy allows
-  Pod->>API: POST /v1/claims/{key}/commit (envelope)
+  Pod->>API: POST /v1/claims/commit {key, envelope}
   Pod-->>Ctl: envelope
   Ctl->>Store: step_completed
   Ctl->>Store: gate_escalated (escalation id)
@@ -1344,6 +1344,7 @@ stateDiagram-v2
     BOUND --> INVOKABLE: check passed
     FETCHED --> FETCHED: no binding admitted, recorded
     BOUND --> BOUND: check failed, recorded
+    PUBLISHED --> UNINSTALLED: uninstall, before anything was fetched
     FETCHED --> UNINSTALLED: uninstall
     BOUND --> UNINSTALLED: uninstall
     INVOKABLE --> UNINSTALLED: uninstall
@@ -1415,7 +1416,7 @@ stateDiagram-v2
 | `FETCHED` | the Cog | Install has pulled the package and provisioned its environment. Not invokable. A binding that cannot be admitted leaves it here, recorded. | glossary, *Install*; Phase 24 |
 | `BOUND` | the Cog | Its requirements are resolved and the binding admitted — from the `models:` stopgap, then from the Cog's own `resolve`. A failing `check` leaves it here, with the failing step recorded. | Phases 24, 25 |
 | `INVOKABLE` | the Cog | `check` passed against the delivered binding and the catalog card is recorded; a run may name the digest. Installing starts no worker. | glossary, *Install*; ADR-0001 D5 |
-| `UNINSTALLED` | the Cog | The install and every runtime resource it created are removed, its warm pool drained. Reachable from every state in which the install holds something on the hub — `FETCHED`, `BOUND`, `INVOKABLE` — so an install stuck before `INVOKABLE` can be removed; a `PUBLISHED` Cog has nothing to remove. | Phases 24, 26 |
+| `UNINSTALLED` | the Cog | The install and every runtime resource it created are removed, its warm pool drained. Reachable from every state the install can be asked to leave, `PUBLISHED` included, so an install removed before a controller fetched anything ends honestly and one stuck before `INVOKABLE` can be removed. | Phases 24, 26 |
 | `MATERIALIZED` | a worker | The executor has brought up the package's `serve` — a child process at `local`, a pod at `remote` — and minted its run token; it is not answering yet. | `LifecycleState.MATERIALIZED`; glossary, *Materialize / worker* |
 | `READY` | a worker | `/healthz` answers; the worker can take an `/invoke`. | `LifecycleState.READY` |
 | `INTERACTING` | a worker | An `/invoke` is in flight: the Harness adapter is driving the harness. Cancellation and the duration deadline act here. | `LifecycleState.INTERACTING` |

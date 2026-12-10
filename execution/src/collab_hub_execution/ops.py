@@ -51,6 +51,11 @@ class OpStep:
     gate: Gate = field(default_factory=Gate)
     frames: tuple[FrameRef, ...] = ()
     """The Frames the step is grounded in, placed beside its input in the task bundle."""
+    install: str | None = None
+    """The install the step runs, when ``cog`` is a pinned reference installed on the hub: whose binding the
+    worker is given."""
+    binding: str | None = None
+    """The id of that install's binding record, named on every event of the step."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,13 +87,13 @@ class CogWorker(Protocol):
         retry or a send back at a Gate uses a *new* key. ``input`` always contains
         the step's original input; ``signal`` carries a send back's findings
         separately and is omitted until a step is sent back.
-        A worker that persists results by key can turn the
-        replay into a no-op — but that durability is the worker's to provide. The
-        reference and Kubernetes workers here do NOT persist keys across pod
-        replacement, so a replaced worker re-runs the side effect: execution is
-        at-least-once across pod replacement. Crash-safe, exactly-once execution
-        (a durable keyed claim) lands with the crash-safe engine backing tracked
-        in #1.
+        A worker honours the key through the keyed claim (``claims.py``): it
+        reserves the key on the hub before it acts and commits its envelope
+        after, so a replay of a committed key is answered with that envelope,
+        and a replay of a key reserved by a worker that was lost before
+        committing fails the step ``outcome-unknown`` rather than acting
+        twice. The Worker SDK and the fake Cogs of ``dev/cogs`` do this; a
+        worker given no hub (``COLLAB_HUB_URL``) acts on every invocation.
         """
 
 
@@ -198,6 +203,8 @@ def _serialize_op(op: OpDefinition) -> dict[str, Any]:
                 "digest": step.digest,
                 "gate": step.gate.to_dict(),
                 **({"frames": [_frame_dict(frame) for frame in step.frames]} if step.frames else {}),
+                **({"install": step.install} if step.install else {}),
+                **({"binding": step.binding} if step.binding else {}),
             }
             for step in op.steps
         ],
@@ -222,6 +229,8 @@ def _deserialize_op(value: dict[str, Any]) -> OpDefinition:
                 frames=tuple(FrameRef(id=f["id"], name=f.get("name") or f["id"], digest=f.get("digest", ""),
                                       ref=f["ref"], uri=f.get("uri"))
                              for f in step.get("frames") or ()),
+                install=step.get("install"),
+                binding=step.get("binding"),
             )
             for step in value["steps"]
         ),

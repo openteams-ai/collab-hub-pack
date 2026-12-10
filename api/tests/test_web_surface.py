@@ -57,6 +57,7 @@ from collab_hub_api.web.authz import (
     verify_web_route_protection,
 )
 from collab_hub_api.web.data_statement import DATA_STATEMENT_CONTACT, DATA_STATEMENT_TEXT
+from collab_hub_api.web.ended_sessions import InMemoryEndedWebSessions
 from collab_hub_api.web.forms import MAX_FORM_BYTES
 from collab_hub_api.web.legal_documents import PLACEHOLDER_NOTICE
 from collab_hub_api.web.privacy_statement import (
@@ -65,6 +66,7 @@ from collab_hub_api.web.privacy_statement import (
     privacy_statement_page,
 )
 from collab_hub_api.web.session import (
+    MAX_SESSION_COOKIE_BYTES,
     SESSION_COOKIE,
     SESSION_PURPOSE,
     TRANSIENT_COOKIE,
@@ -73,6 +75,7 @@ from collab_hub_api.web.session import (
     WebSession,
 )
 from collab_hub_api.web.surface import (
+    BACKCHANNEL_LOGOUT_PATH,
     PRIVACY_PATH,
     PUBLIC_WEB_PATHS,
     TERMS_PATH,
@@ -126,13 +129,16 @@ class _StubIdp:
         self.signing_pem = REALM_KEY_PEM
         self.nonce: str | None = None
         self.sub = "subject-alice"
+        self.sid = "realm-session-1"
+        self.minted: list[str] = []
+        self.extra_jwks: list[dict] = []
 
         idp = self
 
         class _Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 if self.path.endswith("/protocol/openid-connect/certs"):
-                    body = json.dumps({"keys": [REALM_KEY_JWK]}).encode()
+                    body = json.dumps({"keys": [REALM_KEY_JWK, *idp.extra_jwks]}).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
@@ -180,6 +186,7 @@ class _StubIdp:
             "azp": WEB_CLIENT_ID,
             "typ": "ID",
             "sub": self.sub,
+            "sid": self.sid,
             "preferred_username": "alice",
             "name": "Alice Example",
             "email": "alice@example.com",
@@ -191,7 +198,9 @@ class _StubIdp:
         claims.update(self.claims_override)
         for name in self.drop_claims:
             claims.pop(name, None)
-        return jwt.encode(claims, self.signing_pem, algorithm="RS256", headers={"kid": "web-key-1"})
+        token = jwt.encode(claims, self.signing_pem, algorithm="RS256", headers={"kid": "web-key-1"})
+        self.minted.append(token)
+        return token
 
     def close(self) -> None:
         self._server.shutdown()
@@ -270,9 +279,7 @@ async def start_signin(client: AsyncClient, idp: _StubIdp, next_path: str = "/we
 
 async def sign_in(client: AsyncClient, idp: _StubIdp, next_path: str = "/web"):
     params = await start_signin(client, idp, next_path)
-    return await client.get(
-        "/web/oidc/callback", params={"code": "stub-code", "state": params["state"]}
-    )
+    return await client.get("/web/oidc/callback", params={"code": "stub-code", "state": params["state"]})
 
 
 # --- session and transient cookie codec ------------------------------------
@@ -288,6 +295,7 @@ def test_codec_round_trips_a_session():
         csrf="csrf-token",
         issued_at=now,
         expires_at=now + 60,
+        sid="realm-session-1",
     )
     decoded = codec.decode_session(codec.encode_session(session))
     assert decoded == session
@@ -371,8 +379,8 @@ def test_codec_refuses_a_weak_secret():
         "/%2e/web/signin",
     ],
 )
-def test_unsafe_next_targets_fall_back_to_the_overview(value):
-    assert sanitize_next_path(value) == "/web"
+def test_unsafe_next_targets_fall_back_to_the_home_page(value):
+    assert sanitize_next_path(value) == "/web/home"
 
 
 async def test_a_next_naming_the_signin_route_does_not_loop(tmp_path, idp):
@@ -381,18 +389,14 @@ async def test_a_next_naming_the_signin_route_does_not_loop(tmp_path, idp):
     app = make_web_app(tmp_path, idp)
     async with web_client(app) as client:
         await sign_in(client, idp)
-        response = await client.get(
-            "/web/signin", params={"renew": "1", "next": "/web/signin?renew=1"}
-        )
+        response = await client.get("/web/signin", params={"renew": "1", "next": "/web/signin?renew=1"})
         assert response.status_code == 303
         assert response.headers["location"].startswith(idp.issuer)
         params = authorize_params(response.headers["location"])
         idp.nonce = params["nonce"]
-        callback = await client.get(
-            "/web/oidc/callback", params={"code": "stub-code", "state": params["state"]}
-        )
+        callback = await client.get("/web/oidc/callback", params={"code": "stub-code", "state": params["state"]})
     assert callback.status_code == 303
-    assert callback.headers["location"] == "/web"
+    assert callback.headers["location"] == "/web/home"
 
 
 def test_safe_next_targets_are_preserved():
@@ -484,9 +488,7 @@ async def test_signin_register_flag_starts_the_flow_on_the_registration_form(tmp
     app = make_web_app(tmp_path, idp)
     async with web_client(app) as client:
         plain = await client.get("/web/signin", params={"next": "/web"})
-        register = await client.get(
-            "/web/signin", params={"next": "/web", "register": "1"}
-        )
+        register = await client.get("/web/signin", params={"next": "/web", "register": "1"})
     plain_params = authorize_params(plain.headers["location"])
     register_params = authorize_params(register.headers["location"])
     assert "prompt" not in plain_params
@@ -545,9 +547,7 @@ async def test_callback_refuses_a_wrong_state(tmp_path, idp):
     app = make_web_app(tmp_path, idp)
     async with web_client(app) as client:
         await start_signin(client, idp)
-        response = await client.get(
-            "/web/oidc/callback", params={"code": "stub-code", "state": "forged-state"}
-        )
+        response = await client.get("/web/oidc/callback", params={"code": "stub-code", "state": "forged-state"})
         assert response.status_code == 400
         assert idp.token_requests == []
         # No session was minted anywhere along the way.
@@ -558,28 +558,69 @@ async def test_callback_refuses_a_wrong_state(tmp_path, idp):
 async def test_callback_without_a_started_flow_is_refused(tmp_path, idp):
     app = make_web_app(tmp_path, idp)
     async with web_client(app) as client:
-        response = await client.get(
-            "/web/oidc/callback", params={"code": "stub-code", "state": "whatever"}
-        )
+        response = await client.get("/web/oidc/callback", params={"code": "stub-code", "state": "whatever"})
         assert response.status_code == 400
         assert idp.token_requests == []
 
 
-async def test_callback_cannot_be_replayed(tmp_path, idp):
-    # The transient cookie is cleared by the first attempt, so a replayed
-    # callback URL (history, logs) finds no flow to finish.
+async def test_revisiting_a_completed_callback_returns_to_home_without_replaying_sign_in(tmp_path, idp):
+    app = make_web_app(tmp_path, idp)
+    async with web_client(app) as client:
+        params = await start_signin(client, idp, next_path="/web/home")
+        callback_params = {"code": "stub-code", "state": params["state"]}
+        first = await client.get("/web/oidc/callback", params=callback_params)
+        assert first.status_code == 303
+        assert first.headers["location"] == "/web/home"
+        assert TRANSIENT_COOKIE not in dict(client.cookies)
+        session = client.cookies[SESSION_COOKIE]
+
+        # Home and its refresh both work. Chrome Back then revisits the
+        # completed callback in the same signed-in browser.
+        assert "Alice Example" in (await client.get("/web/home")).text
+        assert "Alice Example" in (await client.get("/web/home")).text
+        replay = await client.get("/web/oidc/callback", params=callback_params)
+        assert replay.status_code == 303
+        assert replay.headers["location"] == "/web/home"
+        assert "set-cookie" not in replay.headers
+        assert client.cookies[SESSION_COOKIE] == session
+        assert "Alice Example" in (await client.get(replay.headers["location"])).text
+    assert len(idp.token_requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("params", "transient_cookie"),
+    [
+        pytest.param({"state": "old-state"}, None, id="missing-code"),
+        pytest.param({"code": "stub-code"}, None, id="missing-state"),
+        pytest.param({"code": "stub-code", "state": "old-state", "error": "access_denied"}, None, id="idp-error"),
+        pytest.param({"code": "stub-code", "state": "old-state"}, "invalid", id="invalid-transient-cookie"),
+    ],
+)
+async def test_signed_in_callback_still_reports_malformed_flows(tmp_path, idp, params, transient_cookie):
+    app = make_web_app(tmp_path, idp)
+    async with web_client(app) as client:
+        assert (await sign_in(client, idp)).status_code == 303
+        session = client.cookies[SESSION_COOKIE]
+        if transient_cookie is not None:
+            client.cookies.set(TRANSIENT_COOKIE, transient_cookie, domain="web.test", path="/")
+        response = await client.get("/web/oidc/callback", params=params)
+        assert response.status_code == 400
+        assert client.cookies[SESSION_COOKIE] == session
+    assert len(idp.token_requests) == 1
+
+
+async def test_revisiting_a_completed_callback_cannot_restore_an_ended_session(tmp_path, idp):
     app = make_web_app(tmp_path, idp)
     async with web_client(app) as client:
         params = await start_signin(client, idp)
-        first = await client.get(
-            "/web/oidc/callback", params={"code": "stub-code", "state": params["state"]}
-        )
-        assert first.status_code == 303
-        replay = await client.get(
-            "/web/oidc/callback", params={"code": "stub-code", "state": params["state"]}
-        )
-        assert replay.status_code == 400
-        assert len(idp.token_requests) == 1
+        callback_params = {"code": "stub-code", "state": params["state"]}
+        assert (await client.get("/web/oidc/callback", params=callback_params)).status_code == 303
+        app.state.web_surface.ended_sessions.end(idp.sid)
+
+        response = await client.get("/web/oidc/callback", params=callback_params)
+        assert response.status_code == 400
+        assert (await client.get("/web")).status_code == 303
+    assert len(idp.token_requests) == 1
 
 
 async def test_idp_error_response_fails_without_touching_the_token_endpoint(tmp_path, idp):
@@ -648,9 +689,7 @@ async def test_a_wrong_nonce_is_refused(tmp_path, idp):
     async with web_client(app) as client:
         params = await start_signin(client, idp)
         idp.nonce = "a-nonce-from-some-other-flow"
-        response = await client.get(
-            "/web/oidc/callback", params={"code": "stub-code", "state": params["state"]}
-        )
+        response = await client.get("/web/oidc/callback", params={"code": "stub-code", "state": params["state"]})
         assert response.status_code == 400
 
 
@@ -659,9 +698,7 @@ async def test_a_missing_nonce_is_refused(tmp_path, idp):
     async with web_client(app) as client:
         params = await start_signin(client, idp)
         idp.nonce = None
-        response = await client.get(
-            "/web/oidc/callback", params={"code": "stub-code", "state": params["state"]}
-        )
+        response = await client.get("/web/oidc/callback", params={"code": "stub-code", "state": params["state"]})
         assert response.status_code == 400
 
 
@@ -712,9 +749,11 @@ async def test_an_api_idtoken_cookie_is_not_a_web_session(tmp_path, idp, monkeyp
     monkeypatch.setenv("FRAMES_IDTOKEN_ALLOW_UNSIGNED", "true")
     app = make_web_app(tmp_path, idp)
     header = urlsafe_b64encode(json.dumps({"alg": "none"}).encode()).decode().rstrip("=")
-    payload = urlsafe_b64encode(
-        json.dumps({"preferred_username": "alice", "org_id": "o", "workspace_id": "w"}).encode()
-    ).decode().rstrip("=")
+    payload = (
+        urlsafe_b64encode(json.dumps({"preferred_username": "alice", "org_id": "o", "workspace_id": "w"}).encode())
+        .decode()
+        .rstrip("=")
+    )
     async with web_client(app) as client:
         client.cookies.set("IdToken-test", f"{header}.{payload}.", domain="web.test", path="/")
         response = await client.get("/web")
@@ -752,8 +791,7 @@ async def test_signout_with_the_rendered_csrf_token_ends_the_session(tmp_path, i
         match = re.search(r'name="csrf_token" value="([^"]+)"', page)
         assert match, "the layout must render the CSRF token into the sign-out form"
         response = await client.post("/web/signout", data={"csrf_token": match.group(1)})
-        assert response.status_code == 303
-        assert response.headers["location"] == "/web/signed-out"
+        assert_signout_accepted(response, idp)
         signed_out = await client.get("/web/signed-out")
         assert signed_out.status_code == 200
         assert (await client.get("/web")).status_code == 303
@@ -769,9 +807,7 @@ async def test_signout_with_the_rendered_csrf_token_ends_the_session(tmp_path, i
         ("?next=/web/signin", "/web/signin"),
     ],
 )
-async def test_signing_in_again_returns_to_where_the_person_signed_out_from(
-    tmp_path, idp, query, expected_href
-):
+async def test_signing_in_again_returns_to_where_the_person_signed_out_from(tmp_path, idp, query, expected_href):
     """The signed-out page passes a safe ``next`` on to sign-in, so leaving the
     admin panel and signing in again lands back on the panel. Anything the
     sign-in redirect would refuse is dropped here too."""
@@ -794,16 +830,317 @@ async def test_the_csrf_token_is_accepted_as_a_header_too(tmp_path, idp):
         page = (await client.get("/web")).text
         token = re.search(r'name="csrf_token" value="([^"]+)"', page).group(1)
         response = await client.post("/web/signout", headers={"X-CSRF-Token": token})
-        assert response.status_code == 303
+        assert_signout_accepted(response, idp)
+
+
+# --- issue #335: sign-out ends the realm session too ------------------------------
+#
+# Clearing this surface's cookie alone left the Keycloak session alive, so the
+# next "Log in" signed the person straight back in with no password: sign-out
+# looked broken. Sign-out now hands the browser to the realm's RP-initiated
+# logout. It does so from a page rather than a 303, because the pages' CSP has
+# `form-action 'self'`, and browsers apply form-action to every hop of a form
+# submission's redirect chain: a redirect to the realm would be blocked.
+
+LOGOUT_REFRESH = re.compile(r'<meta http-equiv="refresh" content="0;url=([^"]+)">')
+
+
+def realm_logout_target(response) -> tuple[str, dict[str, str]]:
+    """The realm logout URL a sign-out page sends the browser to, split into
+    the endpoint and its query parameters."""
+
+    match = LOGOUT_REFRESH.search(response.text)
+    assert match, "the sign-out page must forward the browser to the realm logout"
+    url = html.unescape(match.group(1))
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}{parts.path}", {k: v[0] for k, v in parse_qs(parts.query).items()}
+
+
+def assert_signout_accepted(response, idp: _StubIdp) -> None:
+    """Sign-out ran: the answer is the page that forwards to the realm logout."""
+
+    assert response.status_code == 200
+    endpoint, _params = realm_logout_target(response)
+    assert endpoint == f"{idp.issuer}/protocol/openid-connect/logout"
+
+
+async def rendered_csrf(client: AsyncClient) -> str:
+    return re.search(r'name="csrf_token" value="([^"]+)"', (await client.get("/web")).text).group(1)
+
+
+async def test_signout_hands_the_browser_to_the_realm_logout_with_the_id_token(tmp_path, idp):
+    app = make_web_app(tmp_path, idp)
+    async with web_client(app) as client:
+        await sign_in(client, idp)
+        response = await client.post("/web/signout", data={"csrf_token": await rendered_csrf(client)})
+
+        assert response.status_code == 200
+        endpoint, params = realm_logout_target(response)
+        assert endpoint == f"{idp.issuer}/protocol/openid-connect/logout"
+        assert params == {
+            "client_id": WEB_CLIENT_ID,
+            # The ID token this session was minted from: with it Keycloak ends
+            # the session without asking "Do you want to log out?" again.
+            "id_token_hint": idp.minted[-1],
+            "post_logout_redirect_uri": "https://web.test/web/signed-out",
+        }
+        # A person whose browser ignores the refresh still has a way through.
+        links = [html.unescape(h) for h in re.findall(r'<a href="([^"]+)">', response.text)]
+        assert html.unescape(LOGOUT_REFRESH.search(response.text).group(1)) in links
+        # The surface's own session is gone before the realm is even asked.
+        assert (await client.get("/web")).status_code == 303
+
+
+async def test_the_signout_page_is_never_cached(tmp_path, idp):
+    # It carries the ID token in its links; no cache may keep a copy.
+    app = make_web_app(tmp_path, idp)
+    async with web_client(app) as client:
+        await sign_in(client, idp)
+        response = await client.post("/web/signout", data={"csrf_token": await rendered_csrf(client)})
+        assert "no-store" in response.headers["cache-control"]
+
+
+async def test_signout_returns_to_the_configured_public_base_url(tmp_path, idp):
+    # Keycloak checks post_logout_redirect_uri against the client's registered
+    # list, which names the public host, not whatever Host this request bore.
+    app = make_web_app(tmp_path, idp, web={"public_base_url": "https://hub.example"})
+    # Signed in on the public host, as a sign-in started anywhere ends up.
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="https://hub.example") as client:
+        await sign_in(client, idp)
+        token = await rendered_csrf(client)
+        # The sign-out arrives bearing another Host (a proxy, an alias).
+        response = await client.post("/web/signout", data={"csrf_token": token}, headers={"Host": "internal.svc"})
+        _endpoint, params = realm_logout_target(response)
+        assert params["post_logout_redirect_uri"] == "https://hub.example/web/signed-out"
+
+
+@pytest.mark.parametrize(
+    ("next_path", "expected"),
+    [
+        ("/admin/", "https://web.test/web/signed-out?next=%2Fadmin%2F"),
+        ("https://evil.example/", "https://web.test/web/signed-out"),
+        ("//evil.example/", "https://web.test/web/signed-out"),
+        ("/web/home", "https://web.test/web/signed-out"),
+        ("/web", "https://web.test/web/signed-out?next=%2Fweb"),
+    ],
+)
+async def test_signout_carries_a_safe_next_through_the_realm(tmp_path, idp, next_path, expected):
+    """``next`` survives the round trip through Keycloak to the signed-out
+    page, so "Sign in again" still returns to where the person signed out
+    from. Anything sign-in's own allowlist refuses is dropped."""
+
+    app = make_web_app(tmp_path, idp)
+    async with web_client(app) as client:
+        await sign_in(client, idp)
+        response = await client.post(
+            "/web/signout", params={"next": next_path}, data={"csrf_token": await rendered_csrf(client)}
+        )
+        _endpoint, params = realm_logout_target(response)
+        assert params["post_logout_redirect_uri"] == expected
+
+
+async def test_a_session_minted_without_an_id_token_still_ends_the_realm_session(tmp_path, idp):
+    """Cookies issued before this change carry no ID token. Their sign-out
+    still goes to the realm, identified by client_id; Keycloak then asks the
+    person to confirm, which beats leaving the realm session alive."""
+
+    app = make_web_app(tmp_path, idp)
+    codec = SessionCodec(SESSION_SECRET)
+    now = int(time.time())
+    old_cookie = codec.encode(
+        SESSION_PURPOSE,
+        {
+            "sub": "subject-alice",
+            "sid": "realm-session-1",
+            "name": None,
+            "email": None,
+            "csrf": "old-csrf",
+            "iat": now,
+            "exp": now + 600,
+        },
+    )
+    async with web_client(app) as client:
+        client.cookies.set(SESSION_COOKIE, old_cookie, domain="web.test", path="/")
+        response = await client.post("/web/signout", data={"csrf_token": "old-csrf"})
+        assert response.status_code == 200
+        _endpoint, params = realm_logout_target(response)
+        assert "id_token_hint" not in params
+        assert params["client_id"] == WEB_CLIENT_ID
+        assert params["post_logout_redirect_uri"] == "https://web.test/web/signed-out"
+
+
+async def test_a_fetch_signout_is_told_where_to_send_the_browser(tmp_path, idp):
+    """The admin panel signs out with fetch, which cannot follow anyone to the
+    realm. Asked for JSON, sign-out answers with the realm logout URL, and the
+    panel navigates there itself."""
+
+    app = make_web_app(tmp_path, idp)
+    async with web_client(app) as client:
+        await sign_in(client, idp)
+        response = await client.post(
+            "/web/signout",
+            params={"next": "/admin/"},
+            headers={"X-CSRF-Token": await rendered_csrf(client), "Accept": "application/json"},
+        )
+        assert response.status_code == 200
+        assert "no-store" in response.headers["cache-control"]
+        location = response.json()["location"]
+        parts = urlsplit(location)
+        assert f"{parts.scheme}://{parts.netloc}{parts.path}" == f"{idp.issuer}/protocol/openid-connect/logout"
+        params = {k: v[0] for k, v in parse_qs(parts.query).items()}
+        assert params["id_token_hint"] == idp.minted[-1]
+        assert params["post_logout_redirect_uri"] == "https://web.test/web/signed-out?next=%2Fadmin%2F"
+        assert (await client.get("/web")).status_code == 303
+
+
+async def test_an_id_token_too_large_for_the_cookie_is_left_out_not_the_sign_in(tmp_path, idp):
+    """Browsers drop a cookie over 4096 bytes without a word, which would turn
+    a large ID token (a long ``groups`` claim, say) into a sign-in that never
+    sticks. The token is only a convenience for sign-out, so it is the thing
+    left out: the session is kept, and sign-out falls back to ``client_id``."""
+
+    idp.claims_override = {"groups": [f"/org/team-{n:04d}" for n in range(200)]}
+    app = make_web_app(tmp_path, idp)
+    async with web_client(app) as client:
+        response = await sign_in(client, idp)
+        cookie_headers = [h for h in response.headers.get_list("set-cookie") if h.startswith(f"{SESSION_COOKIE}=")]
+        assert len(cookie_headers) == 1
+        assert len(cookie_headers[0].split(";", 1)[0]) <= MAX_SESSION_COOKIE_BYTES
+        assert (await client.get("/web")).status_code == 200
+        signout = await client.post("/web/signout", data={"csrf_token": await rendered_csrf(client)})
+        _endpoint, params = realm_logout_target(signout)
+        assert "id_token_hint" not in params
+        assert params["client_id"] == WEB_CLIENT_ID
+
+
+async def test_a_signin_without_next_lands_on_the_home_page(tmp_path, idp):
+    # #335: sign-in lands on /web/home. The operations overview at /web is for
+    # operators, who reach it by its link, never as anyone's default landing.
+    app = make_web_app(tmp_path, idp)
+    async with web_client(app) as client:
+        params = await start_signin_without_next(client, idp)
+        response = await client.get("/web/oidc/callback", params={"code": "stub-code", "state": params["state"]})
+    assert response.status_code == 303
+    assert response.headers["location"] == "/web/home"
+
+
+async def start_signin_without_next(client: AsyncClient, idp: _StubIdp) -> dict[str, str]:
+    response = await client.get("/web/signin")
+    assert response.status_code == 303
+    params = authorize_params(response.headers["location"])
+    idp.nonce = params["nonce"]
+    return params
+
+
+async def test_signing_out_from_the_account_page_and_in_again_lands_on_home(tmp_path, idp):
+    """The run-through that found it: Log out on /web/account, then "Sign in
+    again" on the signed-out page, ended on the operations overview."""
+
+    app = make_web_app(tmp_path, idp)
+    async with web_client(app) as client:
+        await sign_in(client, idp, "/web/account")
+        account = (await client.get("/web/account")).text
+        token = re.search(r'name="csrf_token" value="([^"]+)"', account).group(1)
+        signout = await client.post("/web/signout", data={"csrf_token": token})
+        _endpoint, params = realm_logout_target(signout)
+        # The realm ends its session, so the next sign-in is a new realm
+        # session; signing back into the ended one is a different case
+        # (test_web_backchannel_logout, the unfinished logout).
+        idp.sid = "realm-session-after-logout"
+        # The realm returns the browser here; follow it as the browser would.
+        signed_out = await client.get(params["post_logout_redirect_uri"])
+        again = html.unescape(re.search(r'<a href="([^"]+)">Sign in again</a>', signed_out.text).group(1))
+        start = await client.get(again)
+        idp.nonce = authorize_params(start.headers["location"])["nonce"]
+        state = authorize_params(start.headers["location"])["state"]
+        landed = await client.get("/web/oidc/callback", params={"code": "stub-code", "state": state})
+    assert landed.headers["location"] == "/web/home"
+
+
+async def test_an_explicit_next_to_the_overview_still_lands_there(tmp_path, idp):
+    # Operators keep their page: only the default moved.
+    app = make_web_app(tmp_path, idp)
+    async with web_client(app) as client:
+        response = await sign_in(client, idp, "/web")
+    assert response.headers["location"] == "/web"
+
+
+def test_the_session_cookie_fits_at_every_id_token_size_up_to_the_limit():
+    """The bound counts what the browser counts: ``name=value``, not the value
+    alone. Walk the ID token across the limit and check every cookie fits, and
+    that a token which does fit is kept rather than dropped early."""
+
+    codec = SessionCodec(SESSION_SECRET)
+    now = int(time.time())
+    kept_near_limit = False
+    for length in range(2800, 3300):
+        session = WebSession(
+            user="subject-alice",
+            name="Alice",
+            email="alice@example.com",
+            csrf="c" * 43,
+            issued_at=now,
+            expires_at=now + 60,
+            sid="realm-session-1",
+            id_token="t" * length,
+        )
+        value = codec.encode_session(session)
+        cookie_bytes = len(f"{SESSION_COOKIE}={value}")
+        assert cookie_bytes <= MAX_SESSION_COOKIE_BYTES, length
+        decoded = codec.decode_session(value)
+        assert decoded is not None
+        if decoded.id_token is not None:
+            assert decoded.id_token == session.id_token
+            kept_near_limit = kept_near_limit or cookie_bytes > MAX_SESSION_COOKIE_BYTES - 8
+    assert kept_near_limit, "a token that fits must be kept, not dropped early"
+
+
+@pytest.mark.parametrize("idt", [5, "", None, ["a"], {"t": "x"}])
+def test_a_session_id_token_that_is_not_a_nonempty_string_decodes_to_none(idt):
+    codec = SessionCodec(SESSION_SECRET)
+    now = int(time.time())
+    value = codec.encode(
+        SESSION_PURPOSE,
+        {"sub": "subject-alice", "sid": "realm-session-1", "csrf": "x", "iat": now, "exp": now + 60, "idt": idt},
+    )
+    decoded = codec.decode_session(value)
+    assert decoded is not None
+    assert decoded.id_token is None
+
+
+async def test_the_signout_refresh_url_is_html_escaped(tmp_path, idp):
+    # The realm URL has `&` between parameters; inside the attribute it must
+    # be `&amp;`, or a parameter named like an entity would be mangled.
+    app = make_web_app(tmp_path, idp)
+    async with web_client(app) as client:
+        await sign_in(client, idp)
+        response = await client.post("/web/signout", data={"csrf_token": await rendered_csrf(client)})
+        raw = LOGOUT_REFRESH.search(response.text).group(1)
+        assert "&amp;" in raw
+        assert "&" not in raw.replace("&amp;", "")
+
+
+def test_codec_round_trips_a_session_with_its_id_token():
+    codec = SessionCodec(SESSION_SECRET)
+    now = int(time.time())
+    session = WebSession(
+        user="subject-alice",
+        name="Alice",
+        email="alice@example.com",
+        csrf="csrf-token",
+        issued_at=now,
+        expires_at=now + 60,
+        sid="realm-session-1",
+        id_token="header.payload.signature",
+    )
+    assert codec.decode_session(codec.encode_session(session)) == session
 
 
 async def test_a_csrf_token_from_another_session_is_refused(tmp_path, idp):
     app = make_web_app(tmp_path, idp)
     async with web_client(app) as first:
         await sign_in(first, idp)
-        first_token = re.search(
-            r'name="csrf_token" value="([^"]+)"', (await first.get("/web")).text
-        ).group(1)
+        first_token = re.search(r'name="csrf_token" value="([^"]+)"', (await first.get("/web")).text).group(1)
     async with web_client(app) as second:
         await sign_in(second, idp)
         response = await second.post("/web/signout", data={"csrf_token": first_token})
@@ -976,8 +1313,7 @@ async def test_the_fallback_reads_the_form_type_however_it_is_spelled(tmp_path, 
             content=f"csrf_token={token}".encode(),
             headers={"Content-Type": content_type},
         )
-        assert response.status_code == 303
-        assert response.headers["location"] == "/web/signed-out"
+        assert_signout_accepted(response, idp)
 
 
 @pytest.mark.parametrize(
@@ -1006,9 +1342,7 @@ async def test_a_type_that_only_begins_like_a_form_is_not_read_as_one(tmp_path, 
             pulled += 1
             yield f"csrf_token={token}".encode()
 
-        response = await client.post(
-            "/web/signout", content=form_shaped_body(), headers={"Content-Type": content_type}
-        )
+        response = await client.post("/web/signout", content=form_shaped_body(), headers={"Content-Type": content_type})
         assert response.status_code == 403
         assert pulled == 0
         # A refused sign-out signs nothing out.
@@ -1034,11 +1368,8 @@ async def test_a_padded_form_under_the_cap_still_signs_out(tmp_path, idp):
         await sign_in(client, idp)
         page = (await client.get("/web")).text
         token = re.search(r'name="csrf_token" value="([^"]+)"', page).group(1)
-        response = await client.post(
-            "/web/signout", data={"csrf_token": token, "padding": "p" * 3000}
-        )
-        assert response.status_code == 303
-        assert response.headers["location"] == "/web/signed-out"
+        response = await client.post("/web/signout", data={"csrf_token": token, "padding": "p" * 3000})
+        assert_signout_accepted(response, idp)
 
 
 async def test_any_route_that_takes_the_dependency_inherits_the_bound(tmp_path, idp):
@@ -1133,7 +1464,7 @@ async def test_operator_pages_admit_operators_and_refuse_others(tmp_path, idp):
     # The issue #87 seam: a resolver installed on app.state. The session
     # principal follows the deployment's identity policy (user_from_claims):
     # unpinned here, so it is the preferred_username, exactly as on the API.
-    app.state.platform_role_resolver = lambda user: ("operator" if user == "alice" else None)
+    app.state.platform_role_resolver = lambda user: "operator" if user == "alice" else None
     async with web_client(app) as client:
         await sign_in(client, idp)
         response = await client.get("/web/test/operator-only")
@@ -1288,12 +1619,138 @@ async def test_a_hardened_map_with_a_public_web_prefix_serves_the_surface(tmp_pa
         assert (await client.get("/", follow_redirects=False)).status_code == 401
 
 
+PUBLIC_BASE_URL = "https://frames.example.com"
+
+
+def public_host_client(app, host: str = PUBLIC_BASE_URL) -> AsyncClient:
+    return AsyncClient(transport=ASGITransport(app=app), base_url=host)
+
+
 async def test_the_public_base_url_overrides_request_derived_redirects(tmp_path, idp):
-    app = make_web_app(tmp_path, idp, web={"public_base_url": "https://frames.example.com"})
-    async with web_client(app) as client:
+    app = make_web_app(tmp_path, idp, web={"public_base_url": PUBLIC_BASE_URL})
+    async with public_host_client(app) as client:
         response = await client.get("/web/signin")
         params = authorize_params(response.headers["location"])
         assert params["redirect_uri"] == "https://frames.example.com/web/oidc/callback"
+
+
+# --- a sign-in started on another host moves to the public host first ---------
+#
+# The transient cookie is __Host-, so it only reaches the host that set it, and
+# Keycloak returns to public_base_url's host. A sign-in started on an alias
+# used to set the cookie where the callback could not see it and always ended on
+# "Sign-in did not complete" (a Billing link to the hub's frames. host on Dev).
+
+
+async def test_a_signin_on_another_host_moves_to_the_public_host_before_setting_a_cookie(tmp_path, idp):
+    app = make_web_app(tmp_path, idp, web={"public_base_url": PUBLIC_BASE_URL})
+    async with public_host_client(app, "https://alias.example.com") as client:
+        response = await client.get("/web/signin", params={"next": "/web/account"})
+    assert response.status_code == 303
+    location = urlsplit(response.headers["location"])
+    assert (location.scheme, location.netloc, location.path) == ("https", "frames.example.com", "/web/signin")
+    assert parse_qs(location.query) == {"next": ["/web/account"], "hop": ["1"]}
+    # No sign-in starts on the alias: nothing there could finish it.
+    assert TRANSIENT_COOKIE not in response.headers.get("set-cookie", "")
+
+
+async def test_the_move_keeps_renew_and_register(tmp_path, idp):
+    app = make_web_app(tmp_path, idp, web={"public_base_url": PUBLIC_BASE_URL})
+    async with public_host_client(app, "https://alias.example.com") as client:
+        response = await client.get("/web/signin", params={"next": "/web", "renew": "1", "register": "1"})
+    query = parse_qs(urlsplit(response.headers["location"]).query)
+    assert query == {"next": ["/web"], "renew": ["1"], "register": ["1"], "hop": ["1"]}
+
+
+async def test_the_move_carries_only_a_sanitized_next(tmp_path, idp):
+    app = make_web_app(tmp_path, idp, web={"public_base_url": PUBLIC_BASE_URL})
+    async with public_host_client(app, "https://alias.example.com") as client:
+        response = await client.get("/web/signin", params={"next": "https://evil.example.com/"})
+    location = urlsplit(response.headers["location"])
+    assert location.netloc == "frames.example.com"
+    # Whatever sign-in's own fallback is: the move adds no rule of its own.
+    assert parse_qs(location.query)["next"] == [sanitize_next_path(None)]
+
+
+@pytest.mark.parametrize("host", ["https://frames.example.com", "https://FRAMES.example.com:8443"])
+async def test_a_signin_on_the_public_host_starts_there(tmp_path, idp, host):
+    # Same host name, any case or port: cookies don't separate hosts by port.
+    app = make_web_app(tmp_path, idp, web={"public_base_url": PUBLIC_BASE_URL})
+    async with public_host_client(app, host) as client:
+        response = await client.get("/web/signin")
+    assert response.headers["location"].startswith(f"{idp.issuer}/protocol/openid-connect/auth?")
+    assert TRANSIENT_COOKIE in response.headers["set-cookie"]
+
+
+async def test_a_signin_already_moved_once_starts_where_it_is(tmp_path, idp):
+    # A proxy that rewrites Host means the app never sees the public host
+    # arrive; the marker stops a redirect loop and keeps today's behaviour.
+    app = make_web_app(tmp_path, idp, web={"public_base_url": PUBLIC_BASE_URL})
+    async with public_host_client(app, "https://internal.svc.example") as client:
+        response = await client.get("/web/signin", params={"next": "/web", "hop": "1"})
+    assert response.headers["location"].startswith(f"{idp.issuer}/protocol/openid-connect/auth?")
+
+
+async def test_the_move_runs_before_the_signed_in_shortcut(tmp_path, idp):
+    """A session on the alias (one from a hop=1 sign-in, or from before
+    public_base_url was set) must not short-circuit the move: answering
+    "already signed in" there would keep the person on a host whose sign-in
+    can never complete again."""
+
+    app = make_web_app(tmp_path, idp, web={"public_base_url": PUBLIC_BASE_URL})
+    now = int(time.time())
+    alias_session = SessionCodec(SESSION_SECRET).encode_session(
+        WebSession(
+            user="subject-alice",
+            name=None,
+            email=None,
+            csrf="c",
+            issued_at=now,
+            expires_at=now + 600,
+            sid="realm-session-1",
+        )
+    )
+    async with public_host_client(app, "https://alias.example.com") as client:
+        client.cookies.set(SESSION_COOKIE, alias_session, domain="alias.example.com", path="/")
+        response = await client.get("/web/signin", params={"next": "/web/account"})
+    assert response.status_code == 303
+    location = urlsplit(response.headers["location"])
+    assert (location.netloc, location.path) == ("frames.example.com", "/web/signin")
+
+
+async def test_the_move_logs_both_hosts(tmp_path, idp, caplog):
+    # An alias and a proxy rewriting Host look alike from inside; the hosts
+    # on the line are what tells an operator which one they have.
+    app = make_web_app(tmp_path, idp, web={"public_base_url": PUBLIC_BASE_URL})
+    with caplog.at_level("INFO", logger="frames_server.web"):
+        async with public_host_client(app, "https://alias.example.com") as client:
+            await client.get("/web/signin")
+    records = [r for r in caplog.records if r.getMessage() == "web_sign_in_moved_to_public_host"]
+    assert len(records) == 1
+    assert (records[0].request_host, records[0].public_host) == ("alias.example.com", "frames.example.com")
+
+
+async def test_without_a_public_base_url_a_signin_starts_on_any_host(tmp_path, idp):
+    app = make_web_app(tmp_path, idp)
+    async with public_host_client(app, "https://alias.example.com") as client:
+        response = await client.get("/web/signin")
+    params = authorize_params(response.headers["location"])
+    assert params["redirect_uri"] == "https://alias.example.com/web/oidc/callback"
+
+
+async def test_signed_in_on_the_public_host_a_page_on_an_alias_lands_signed_in(tmp_path, idp):
+    """The Dev report: signed in on the hub, a link to the frames. host's
+    account page ended on "Sign-in did not complete". It now lands on the
+    account page on the public host, without asking Keycloak again."""
+
+    app = make_web_app(tmp_path, idp, web={"public_base_url": PUBLIC_BASE_URL})
+    async with public_host_client(app) as client:
+        signed_in = await sign_in(client, idp, "/web")
+        assert signed_in.status_code == 303
+        response = await client.get("https://alias.example.com/web/account", follow_redirects=True)
+    assert response.status_code == 200
+    assert response.url == "https://frames.example.com/web/account"
+    assert not any(str(r.url).startswith(idp.issuer) for r in response.history)
 
 
 # --- non-ASCII hostile values must refuse, never crash ---------------------------
@@ -1314,9 +1771,7 @@ async def test_a_non_ascii_nonce_claim_is_refused_not_crashed(tmp_path, idp):
     async with web_client(app) as client:
         params = await start_signin(client, idp)
         idp.claims_override = {"nonce": "жетон"}
-        response = await client.get(
-            "/web/oidc/callback", params={"code": "stub-code", "state": params["state"]}
-        )
+        response = await client.get("/web/oidc/callback", params={"code": "stub-code", "state": params["state"]})
         assert response.status_code == 400
 
 
@@ -1419,6 +1874,51 @@ def test_an_insecure_public_base_url_is_refused(tmp_path, idp):
         make_web_app(tmp_path, idp, web={"public_base_url": "http://frames.example.com"})
 
 
+# A leading NUL parses away: urlsplit("\x00https://h/") is a clean https URL,
+# while the raw bytes ride into every derived endpoint and redirect. Each URL
+# check refuses it on the raw string, the same way the account link does.
+HIDDEN_CHARACTER_URLS = [
+    "\x00https://auth.example.com/realms/nebari",
+    "https://auth.example.com/realms/nebari\x7f",
+    "https://auth.example.com/realms/\u200bnebari",
+    "https://auth.example.com/realms/nebari\r\nSet-Cookie: a=b",
+    "https://auth.example.com/realms/ nebari",
+]
+
+
+@pytest.mark.parametrize("url", HIDDEN_CHARACTER_URLS, ids=repr)
+def test_an_issuer_with_a_hidden_character_fails_the_rollout(tmp_path, idp, url):
+    from collab_hub_api.web.oidc import invalid_realm_url_reason
+
+    assert invalid_realm_url_reason(url) in (
+        "it contains a control or non-printable character",
+        "it contains whitespace",
+    )
+    with pytest.raises(RuntimeError, match="realm URL is unusable \\(it contains"):
+        make_web_app(tmp_path, idp, web={"issuer_url": url})
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://auth.example.com:0/realms/nebari", "http://localhost:0/realms/nebari"],
+)
+def test_an_issuer_on_port_0_fails_the_rollout(tmp_path, idp, url):
+    # Parses, but no browser will follow a redirect to it and nothing listens.
+    with pytest.raises(RuntimeError, match="realm URL is unusable \\(its port is 0"):
+        make_web_app(tmp_path, idp, web={"issuer_url": url})
+
+
+def test_a_public_base_url_on_port_0_is_refused(tmp_path, idp):
+    with pytest.raises(RuntimeError, match="public_base_url is unusable \\(its port is 0"):
+        make_web_app(tmp_path, idp, web={"public_base_url": "https://frames.example.com:0"})
+
+
+@pytest.mark.parametrize("url", [u.replace("/realms/nebari", "") for u in HIDDEN_CHARACTER_URLS], ids=repr)
+def test_a_public_base_url_with_a_hidden_character_is_refused(tmp_path, idp, url):
+    with pytest.raises(RuntimeError, match="public_base_url is unusable \\(it contains"):
+        make_web_app(tmp_path, idp, web={"public_base_url": url})
+
+
 # --- codex round 2: fail-closed routing, headers, lifetime, resolver -------------
 
 
@@ -1443,22 +1943,32 @@ def test_every_web_route_outside_the_allowlist_requires_a_session(tmp_path, idp)
         if route.path in PUBLIC_WEB_PATHS:
             continue
         checked += 1
-        dependency_calls = [d.call for d in route.dependant.dependencies]
-        assert require_web_session in dependency_calls, (
-            f"{route.path} is not in PUBLIC_WEB_PATHS and does not require a web session"
-        )
+        assert _requires_a_session(route), f"{route.path} is not in PUBLIC_WEB_PATHS and does not require a web session"
     assert checked, "expected at least one session-gated /web route"
+
+
+def _requires_a_session(route) -> bool:
+    """``require_web_session`` as a direct dependency, or, at ``/web/signout`` and
+    nowhere else, Log out's ``require_signout_csrf`` (a verified cookie without
+    the ended-session lookup, so Log out works while that store is down)."""
+
+    from collab_hub_api.web.authz import require_signout_csrf, require_signout_session
+    from collab_hub_api.web.surface import SIGNOUT_PATH
+
+    calls = [d.call for d in route.dependant.dependencies]
+    if require_web_session in calls:
+        return True
+    if route.path != SIGNOUT_PATH or require_signout_csrf not in calls:
+        return False
+    (csrf,) = [d for d in route.dependant.dependencies if d.call is require_signout_csrf]
+    return [d.call for d in csrf.dependencies] == [require_signout_session]
 
 
 def test_the_public_allowlist_is_exactly_what_is_registered_public(tmp_path, idp):
     # The other direction: nothing quietly public that the allowlist does not
     # name, and no stale allowlist entry that no longer exists.
     app = make_web_app(tmp_path, idp)
-    registered_public = {
-        route.path
-        for route in web_routes(app)
-        if require_web_session not in [d.call for d in route.dependant.dependencies]
-    }
+    registered_public = {route.path for route in web_routes(app) if not _requires_a_session(route)}
     assert registered_public == set(PUBLIC_WEB_PATHS)
 
 
@@ -1533,9 +2043,7 @@ def test_the_session_lifetime_ceiling_is_enforced(tmp_path, idp):
         Config.parse(web_values(tmp_path, idp, web={"session_lifetime_seconds": 7 * 24 * 3600}))
     with pytest.raises(Exception, match="session_lifetime_seconds"):
         Config.parse(
-            web_values(
-                tmp_path, idp, web={"session_lifetime_seconds": WEB_SESSION_LIFETIME_CEILING_SECONDS + 1}
-            )
+            web_values(tmp_path, idp, web={"session_lifetime_seconds": WEB_SESSION_LIFETIME_CEILING_SECONDS + 1})
         )
     lowered = Config.parse(web_values(tmp_path, idp, web={"session_lifetime_seconds": 900}))
     assert lowered.web.session_lifetime_seconds == 900
@@ -1545,9 +2053,7 @@ async def test_the_session_cookie_expires_at_the_configured_lifetime(tmp_path, i
     app = make_web_app(tmp_path, idp, web={"session_lifetime_seconds": 900})
     async with web_client(app) as client:
         response = await sign_in(client, idp)
-    session_cookie = next(
-        value for value in response.headers.get_list("set-cookie") if SESSION_COOKIE in value
-    )
+    session_cookie = next(value for value in response.headers.get_list("set-cookie") if SESSION_COOKIE in value)
     assert "Max-Age=900" in session_cookie
 
 
@@ -1794,6 +2300,7 @@ def a_surface(**overrides) -> dict:
         "codec": SessionCodec(SESSION_SECRET),
         "session_lifetime_seconds": 3600,
         "public_base_url": "",
+        "ended_sessions": InMemoryEndedWebSessions(3600),
         **overrides,
     }
 
@@ -1822,9 +2329,7 @@ async def test_no_session_cookie_can_outlive_the_ceiling(tmp_path, idp):
     object.__setattr__(app.state.web_surface, "session_lifetime_seconds", 7 * 24 * 3600)
     async with web_client(app) as client:
         response = await sign_in(client, idp)
-        session_cookie = next(
-            value for value in response.headers.get_list("set-cookie") if SESSION_COOKIE in value
-        )
+        session_cookie = next(value for value in response.headers.get_list("set-cookie") if SESSION_COOKIE in value)
         assert f"Max-Age={WEB_SESSION_LIFETIME_CEILING_SECONDS}" in session_cookie
         # And the signed exp agrees with the cookie's Max-Age.
         decoded = SessionCodec(SESSION_SECRET).decode_session(dict(client.cookies)[SESSION_COOKIE])
@@ -2175,9 +2680,7 @@ async def test_the_mint_path_does_not_call_through_an_overridable_accessor(tmp_p
     object.__setattr__(surface, "session_lifetime_seconds", 7 * 24 * 3600)
     async with web_client(app) as client:
         response = await sign_in(client, idp)
-    session_cookie = next(
-        value for value in response.headers.get_list("set-cookie") if SESSION_COOKIE in value
-    )
+    session_cookie = next(value for value in response.headers.get_list("set-cookie") if SESSION_COOKIE in value)
     assert f"Max-Age={WEB_SESSION_LIFETIME_CEILING_SECONDS}" in session_cookie
 
 
@@ -2213,9 +2716,7 @@ def forged_route_object():
 
     route = Route("/web/forged", endpoint=endpoint)
     # The forgery: claim a dependency tree naming the real session dependency.
-    route.dependant = SimpleNamespace(
-        dependencies=[SimpleNamespace(call=require_web_session, dependencies=[])]
-    )
+    route.dependant = SimpleNamespace(dependencies=[SimpleNamespace(call=require_web_session, dependencies=[])])
     return route
 
 
@@ -2355,12 +2856,8 @@ def test_placeholder_copy_is_labelled_as_placeholder() -> None:
     # Unreviewed legal text is linked from a real consent gate, so it must say
     # so on its face. The banner is driven by each document's own flag, and
     # clearing that flag is the act that asserts counsel has seen the copy.
-    assert TERMS_OF_SERVICE_IS_PLACEHOLDER is (
-        html.escape(PLACEHOLDER_NOTICE) in terms_of_service_page()
-    )
-    assert PRIVACY_STATEMENT_IS_PLACEHOLDER is (
-        html.escape(PLACEHOLDER_NOTICE) in privacy_statement_page()
-    )
+    assert TERMS_OF_SERVICE_IS_PLACEHOLDER is (html.escape(PLACEHOLDER_NOTICE) in terms_of_service_page())
+    assert PRIVACY_STATEMENT_IS_PLACEHOLDER is (html.escape(PLACEHOLDER_NOTICE) in privacy_statement_page())
 
 
 def test_the_documents_publish_the_data_statement_contact() -> None:
@@ -2392,6 +2889,10 @@ async def test_the_guard_leaves_the_public_allowlist_reachable(tmp_path, idp):
     async with web_client(app) as client:
         for path in sorted(PUBLIC_WEB_PATHS):
             response = await client.get(path)
+            if path == BACKCHANNEL_LOGOUT_PATH:
+                # Keycloak's server-to-server POST: reached, and not a GET.
+                assert response.status_code == 405, path
+                continue
             assert response.status_code in (200, 303, 400), path
             if response.status_code == 303:
                 # Only the callback bounces, and never back to sign-in.
@@ -2422,9 +2923,7 @@ async def test_the_guard_preserves_the_next_target_including_query(tmp_path, idp
     async with web_client(app) as client:
         response = await client.get("/admin/invitations", params={"page": "2"})
         assert response.status_code == 303
-        assert response.headers["location"] == (
-            "/web/signin?next=%2Fadmin%2Finvitations%3Fpage%3D2"
-        )
+        assert response.headers["location"] == ("/web/signin?next=%2Fadmin%2Finvitations%3Fpage%3D2")
 
 
 async def test_the_guard_does_not_touch_paths_off_the_surface(tmp_path, idp):
@@ -2459,8 +2958,7 @@ async def test_guard_denials_are_observable(tmp_path, idp, caplog):
     assert response.status_code == 303
     assert "x-request-id" in response.headers
     assert any(
-        record.name == "frames_server.access"
-        and getattr(record, "path", None) == "/web/future-page"
+        record.name == "frames_server.access" and getattr(record, "path", None) == "/web/future-page"
         for record in caplog.records
     )
 
@@ -2717,9 +3215,7 @@ async def test_websocket_refusals_carry_a_request_id_and_a_metric(tmp_path, idp,
     from collab_hub_api.frames.observability import REQUEST_COUNT, UNMATCHED_PATH_LABEL
 
     def refusal_count() -> float:
-        return REQUEST_COUNT.labels(
-            method="WEBSOCKET", path=UNMATCHED_PATH_LABEL, status="1008"
-        )._value.get()
+        return REQUEST_COUNT.labels(method="WEBSOCKET", path=UNMATCHED_PATH_LABEL, status="1008")._value.get()
 
     before = refusal_count()
     app = make_web_app(tmp_path, idp)
@@ -2873,9 +3369,7 @@ async def test_the_access_log_still_records_the_real_refused_path(tmp_path, idp,
     with caplog.at_level("INFO", logger="frames_server.access"):
         async with web_client(app) as client:
             await client.get("/web/some-invented-path")
-    assert any(
-        getattr(record, "path", None) == "/web/some-invented-path" for record in caplog.records
-    )
+    assert any(getattr(record, "path", None) == "/web/some-invented-path" for record in caplog.records)
 
 
 async def test_an_inbound_request_id_does_not_become_the_correlation_id(tmp_path, idp, caplog):
@@ -2890,9 +3384,7 @@ async def test_an_inbound_request_id_does_not_become_the_correlation_id(tmp_path
         add_anonymous_websocket(app)
         with caplog.at_level("INFO"):
             with pytest.raises(WebSocketDisconnect):
-                with client.websocket_connect(
-                    "/web/live", headers={"x-request-id": "victim-correlation-id"}
-                ) as socket:
+                with client.websocket_connect("/web/live", headers={"x-request-id": "victim-correlation-id"}) as socket:
                     socket.receive_text()
     records = [
         record
@@ -3179,19 +3671,21 @@ def test_the_exemption_is_load_bearing_not_a_vacuous_pass(tmp_path, idp):
         verify_web_route_protection(app.routes)
 
 
-def test_signout_is_the_only_state_changing_route_and_it_is_gated(tmp_path, idp):
+def test_signout_and_the_backchannel_logout_are_the_only_state_changing_routes(tmp_path, idp):
     from collab_hub_api.web.authz import route_enforces_csrf, route_unsafe_methods
 
     app = make_web_app(tmp_path, idp)
-    mutating = [
-        route
+    mutating = {
+        route.path: route
         for route in app.routes
-        if isinstance(route, APIRoute)
-        and route.path.startswith("/web")
-        and route_unsafe_methods(route)
-    ]
-    assert [route.path for route in mutating] == ["/web/signout"]
-    assert route_enforces_csrf(mutating[0])
+        if isinstance(route, APIRoute) and route.path.startswith("/web") and route_unsafe_methods(route)
+    }
+    assert sorted(mutating) == [BACKCHANNEL_LOGOUT_PATH, "/web/signout"]
+    assert route_enforces_csrf(mutating["/web/signout"])
+    # Keycloak's call carries neither a session nor a CSRF token: the logout
+    # token is its authentication, and all it can do is end a session.
+    assert BACKCHANNEL_LOGOUT_PATH in PUBLIC_WEB_PATHS
+    assert not route_enforces_csrf(mutating[BACKCHANNEL_LOGOUT_PATH])
 
 
 # --- second-reader finding 2: the guard covers three prefixes, the map check one --
@@ -3268,9 +3762,7 @@ def test_a_guarded_prefix_with_no_routes_asks_nothing_of_the_map(tmp_path, idp):
     security = hardened_map()
     app = make_web_app(tmp_path, idp, security=security)
     config = Config.parse(web_values(tmp_path, idp, security=security))
-    assert not any(
-        isinstance(route, APIRoute) and route.path.startswith("/org") for route in app.routes
-    )
+    assert not any(isinstance(route, APIRoute) and route.path.startswith("/org") for route in app.routes)
     enforce_web_surface_map_access(app.routes, config)
 
 
@@ -3304,9 +3796,7 @@ def test_a_legacy_identity_deployment_warns_rather_than_refusing(tmp_path, idp, 
     assert "web_identity_not_pinned_to_sub" in caplog.text
     # And it still serves: the surface is usable for everything that does not
     # need operator authority.
-    assert any(
-        isinstance(route, APIRoute) and route.path == "/web/signin" for route in app.routes
-    )
+    assert any(isinstance(route, APIRoute) and route.path == "/web/signin" for route in app.routes)
 
 
 def test_a_pinned_deployment_is_silent(tmp_path, idp, monkeypatch, caplog):
@@ -3566,9 +4056,7 @@ def test_an_exemption_on_a_route_with_no_unsafe_method_fails_the_rollout(tmp_pat
     # /web is a GET-only page; exempting it claims something untrue.
     surface_module.CSRF_ENFORCED_IN_ROUTE = original | {"/web"}
     try:
-        assert stale_csrf_exemptions(app.routes) == [
-            "/web answers no state-changing method, so it needs no exemption"
-        ]
+        assert stale_csrf_exemptions(app.routes) == ["/web answers no state-changing method, so it needs no exemption"]
     finally:
         surface_module.CSRF_ENFORCED_IN_ROUTE = original
 
@@ -3645,9 +4133,7 @@ def test_the_shipped_admin_entries_lead_their_routes_without_failing(tmp_path, i
     from collab_hub_api.web.surface import CSRF_ENFORCED_IN_ROUTE
 
     app = make_web_app(tmp_path, idp)
-    mounted_paths = {
-        route.path for route in app.routes if isinstance(route, APIRoute)
-    }
+    mounted_paths = {route.path for route in app.routes if isinstance(route, APIRoute)}
     unmounted = {path for path in CSRF_ENFORCED_IN_ROUTE if path not in mounted_paths}
     assert unmounted == {
         "/admin/invitations",
@@ -3674,7 +4160,6 @@ def test_the_admin_entries_will_cover_the_routes_when_they_arrive(tmp_path, idp)
     assert unprotected_web_routes(app.routes) == []
     assert stale_csrf_exemptions(app.routes) == []
     verify_web_route_protection(app.routes)
-
 
 
 # ---------------------------------------------------------------------------
@@ -3716,3 +4201,158 @@ def test_the_surface_stylesheet_shouts_at_nobody():
     from collab_hub_api.web.pages import STYLESHEET
 
     assert "text-transform: uppercase" not in STYLESHEET
+
+
+# --- The optional account link (#275) ---------------------------------------
+
+ACCOUNT_URL = "https://billing.example.com/account?plan=1"
+ACCOUNT_LINK = f'<a href="{html.escape(ACCOUNT_URL)}">Billing</a>'
+
+
+async def test_no_account_link_renders_unless_the_deployment_sets_one(tmp_path, idp):
+    """The default: nothing to see, no billing configuration needed."""
+
+    app = make_web_app(tmp_path, idp)
+    assert app.state.web_surface.account_page_url == ""
+    async with web_client(app) as client:
+        await sign_in(client, idp)
+        overview = await client.get("/web")
+    assert overview.status_code == 200
+    assert "Sign out" in overview.text
+    assert "Billing" not in overview.text
+
+
+async def test_the_account_link_renders_from_configuration_when_set(tmp_path, idp):
+    app = make_web_app(tmp_path, idp, web={"account_page_url": f"  {ACCOUNT_URL} "})
+    assert app.state.web_surface.account_page_url == ACCOUNT_URL
+    async with web_client(app) as client:
+        await sign_in(client, idp)
+        overview = await client.get("/web")
+    assert overview.status_code == 200
+    assert ACCOUNT_LINK in overview.text
+    assert overview.text.count("Billing") == 1
+    assert overview.text.index("Billing") < overview.text.index("Sign out")
+    # A same-tab link like every other on the surface: no window-opening
+    # attributes, and the page-level no-referrer meta covers the Referer.
+    assert "target=" not in overview.text
+    assert 'name="referrer" content="no-referrer"' in overview.text
+
+
+# The anonymous case lives in test_acceptance_page.py: /invite/accept is the
+# one public page that renders the footer when signed in, so signed out with
+# the value set is the case that exercises the rule. /web/data-statement never
+# shows a footer and would pass either way.
+
+
+def test_render_page_writes_the_link_only_in_the_signed_in_footer():
+    from collab_hub_api.web.pages import render_page
+
+    signed_in = render_page(
+        title="t", body="", identity_label="Alice", csrf_token="tok", account_url='https://x.example/a?b=1&c="2"'
+    )
+    assert '<a href="https://x.example/a?b=1&amp;c=&quot;2&quot;">Billing</a> · ' in signed_in
+    assert signed_in.index("Billing") < signed_in.index("Sign out")
+    for anonymous in (
+        render_page(title="t", body="", account_url="https://x.example/a"),
+        render_page(title="t", body="", identity_label="Alice", csrf_token="tok"),
+        render_page(title="t", body="", identity_label="Alice", csrf_token="tok", account_url=""),
+    ):
+        assert "Billing" not in anonymous
+
+
+def test_account_page_url_is_empty_without_a_surface_or_a_value():
+    from collab_hub_api.web.surface import account_page_url
+
+    app = FastAPI()
+    request = Request({"type": "http", "app": app, "headers": []})
+    assert account_page_url(request) == ""
+    app.state.web_surface = WebSurface(**a_surface())
+    assert account_page_url(request) == ""
+    app.state.web_surface = WebSurface(**a_surface(account_page_url=ACCOUNT_URL))
+    assert account_page_url(request) == ACCOUNT_URL
+
+
+# The refusal table draws on the adversarial inputs the surface's own realm-URL
+# tests use, plus the cases a footer href invites: other schemes, credentials,
+# cleartext and loopback lookalikes, and hidden characters. Each row:
+# (value, reason fragment).
+UNUSABLE_LINKS = [
+    # Scheme
+    ("javascript:alert(1)", "http"),
+    ("data:text/html,<script>alert(1)</script>", "http"),
+    ("file:///etc/passwd", "http"),
+    ("FILE:///etc/passwd", "http"),
+    ("ftp://billing.example.com/", "http"),
+    ("myapp://do-something-privileged", "http"),
+    ("mailto:billing@example.com", "http"),
+    # No host, or not absolute
+    ("/account", "http"),
+    ("//billing.example.com/account", "http"),
+    ("billing.example.com/account", "http"),
+    ("https://", "names no host"),
+    ("https:///account", "names no host"),
+    ("https://:443/account", "names no host"),
+    ("https:foo", "names no host"),
+    # Cleartext off loopback, including the lookalikes a suffix rule would pass
+    ("http://billing.example.com/", "plain http"),
+    ("http://93.184.216.34/", "plain http"),
+    ("http://localhost.example.com/", "plain http"),
+    ("http://127.0.0.1.example.com/", "plain http"),
+    ("http://0.0.0.0:9000/", "plain http"),
+    # Credentials
+    ("https://user:pw@billing.example.com/", "credentials"),
+    ("https://user@billing.example.com/", "credentials"),
+    ("http://localhost@evil.example/", "credentials"),
+    # Port
+    ("https://billing.example.com:abc/", "port"),
+    ("https://billing.example.com:99999/", "port"),
+    ("https://billing.example.com:0/", "port is 0"),
+    # Malformed authority
+    ("https://[::1", "parsed"),
+    # Whitespace and control characters, on the raw string
+    ("https://billing.example.com/a b", "whitespace"),
+    ("https://billing.example.com/\u00a0x", "non-printable"),
+    ("https://billing.example.com/\u200bx", "non-printable"),
+    ("\x00https://billing.example.com/", "control"),
+    ("https://billing.example.com/\x7f", "control"),
+    ("https://billing.example.com/x\r\nSet-Cookie: a=b", "control"),
+    ("https://billing.example.com/\tx", "control"),
+]
+
+
+@pytest.mark.parametrize(("value", "reason"), UNUSABLE_LINKS, ids=[repr(v) for v, _ in UNUSABLE_LINKS])
+def test_a_value_that_cannot_be_a_link_is_refused_at_startup(tmp_path, idp, value, reason):
+    from pydantic import ValidationError
+
+    from collab_hub_api.config import WebConfig
+    from collab_hub_api.web.oidc import invalid_link_url_reason
+
+    assert reason in (invalid_link_url_reason(value) or "")
+    # Through the model, whether or not the surface is enabled: the value lands in an href.
+    # Reason first, as public_base_url does, so an operator reads why before what.
+    with pytest.raises(ValidationError, match="web.account_page_url is unusable \\(") as refused:
+        WebConfig(account_page_url=value)
+    assert reason in str(refused.value)
+    with pytest.raises(ValidationError, match="web.account_page_url"):
+        Config.parse(web_values(tmp_path, idp, web={"account_page_url": value}))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "   ",
+        ACCOUNT_URL,
+        "HTTPS://Billing.Example.com:8443/Account",
+        "https://billing.example.com/account#invoices",
+        "https://[2001:db8::1]:8443/account",
+        "http://localhost:3000/account",
+        "http://LOCALHOST/account",
+        "http://127.0.0.1:8080/",
+        "http://[::1]:9000/",
+    ],
+)
+def test_a_usable_or_empty_value_is_accepted(value):
+    from collab_hub_api.config import WebConfig
+
+    assert WebConfig(account_page_url=value).account_page_url == value.strip()

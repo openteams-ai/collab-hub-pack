@@ -691,8 +691,15 @@ def _get_jwks_client(jwks_url: str):
     return client
 
 
+ACCEPTED_JWT_ALGORITHMS = ("RS256", "ES256")
+"""The signing algorithms every realm-signed token is verified with: bearer and
+ID tokens, and the web surface's back-channel logout tokens. One constant so
+the token kinds cannot drift apart. Asymmetric only: ``none`` and the HMAC
+family are refused, so a public key can never be used as a shared secret."""
+
+
 def decode_verified_jwt(token: str, *, jwks_url: str | None, issuer: str | None, audience: str | None) -> dict:
-    """Verify a JWT signature and decode its payload."""
+    """Verify a JWT signature (:data:`ACCEPTED_JWT_ALGORITHMS`) and decode its payload."""
 
     if not jwks_url:
         raise TokenDecodeError("JWT verification is not configured")
@@ -709,7 +716,7 @@ def decode_verified_jwt(token: str, *, jwks_url: str | None, issuer: str | None,
         return jwt.decode(
             token,
             signing_key.key,
-            algorithms=["RS256", "ES256"],
+            algorithms=list(ACCEPTED_JWT_ALGORITHMS),
             audience=audience,
             issuer=issuer,
             options=decode_options,
@@ -807,9 +814,7 @@ def auth_context_from_claims(claims: dict) -> AuthContext | None:
     if not user:
         return None
     org_id = _claim_value(claims, ("org_id", "organization_id", "org")) or _env_value("FRAMES_AUTH_DEFAULT_ORG")
-    workspace_id = _claim_value(claims, ("workspace_id", "workspace")) or _env_value(
-        "FRAMES_AUTH_DEFAULT_WORKSPACE"
-    )
+    workspace_id = _claim_value(claims, ("workspace_id", "workspace")) or _env_value("FRAMES_AUTH_DEFAULT_WORKSPACE")
     if not org_id or not workspace_id:
         return None
     return AuthContext(
@@ -984,9 +989,7 @@ def resolve_auth_context(request: Request, claims: dict) -> AuthContext | None:
     """Build the auth context for accepted claims via the configured org source."""
 
     if org_source_resolves_membership():
-        return auth_context_from_membership(
-            claims, _request_org_store(request), auto_admit=single_org_declaration()
-        )
+        return auth_context_from_membership(claims, _request_org_store(request), auto_admit=single_org_declaration())
     return auth_context_from_claims(claims)
 
 

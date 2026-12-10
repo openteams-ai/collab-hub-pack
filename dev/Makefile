@@ -22,7 +22,7 @@ CLI_DIR     := $(ROOT)/cli
 CLI         := $(CLI_DIR)/.venv/bin/collab-hub
 LOCAL       := $(CURDIR)/.local
 COMPOSE     := docker compose -f $(CURDIR)/compose.yaml
-ALL_PROFILES := --profile auth --profile fakes --profile desktop
+ALL_PROFILES := --profile auth --profile fakes --profile desktop --profile registry
 
 # --- API process -----------------------------------------------------------
 API_HOST    ?= 127.0.0.1
@@ -116,7 +116,8 @@ DEV_AUTH_ENV := \
   DEV_AUTH_ENABLED=true \
   DEV_AUTH_USER=dev-user \
   DEV_AUTH_ORG=dev-org \
-  DEV_AUTH_WORKSPACE=default
+  DEV_AUTH_WORKSPACE=default \
+  'COLLAB_HUB_API__COGS__INSTALL__ALLOWED_USERS=["dev-user"]'
 
 # Level 1 only: the Cog catalog in process memory, so the catalog read API
 # (/v1/cogs) answers 200 with no database. Every other level rides Postgres,
@@ -133,6 +134,17 @@ RUNS_PACKAGES_ENV := COLLAB_HUB_API__RUNS__PACKAGES=$(COGS)
 RUNS_ENV := \
   COLLAB_HUB_API__RUNS__TRACK_PATH=$(LOCAL)/track.sqlite \
   $(RUNS_PACKAGES_ENV)
+
+# The dev registry (`make registry`, level 2): where `make cog-publish` publishes a Cog and the catalog
+# indexes it from, as a static source reached over plain HTTP. REGISTRY_REPOS lists the repositories the
+# source indexes; `make cog-publish COG=` names its repository cogs/<name>.
+REGISTRY_HOST ?= 127.0.0.1:5050
+REGISTRY_REPOS ?= cogs/echo,cogs/hermes
+REGISTRY_SOURCE_ENV := COLLAB_HUB_API__COGS__REGISTRY_SOURCES=[{"id":"dev","kind":"static","url":"http://$(REGISTRY_HOST)","repositories":[$(shell printf '%s' '$(REGISTRY_REPOS)' | sed 's/[^,]*/"&"/g')]}]
+REGISTRY_ENV := \
+  '$(REGISTRY_SOURCE_ENV)' \
+  COLLAB_HUB_API__COGS__INDEX__ENABLED=true \
+  COLLAB_HUB_API__COGS__INDEX__INTERVAL_SECONDS=10
 
 # Real bearer verification against the local Keycloak realm.
 #
@@ -197,7 +209,9 @@ FAKE_CONNECTOR_ENV := \
   COLLAB_HUB_API__CONNECTORS__SLACK__BROKER_TOKEN_URL=http://127.0.0.1:8082/broker/token \
   COLLAB_HUB_API__CONNECTORS__SLACK__API_BASE_URL=http://127.0.0.1:8082/api \
   COLLAB_HUB_API__CONNECTORS__GITHUB__BROKER_TOKEN_URL=http://127.0.0.1:8083/broker/token \
-  COLLAB_HUB_API__CONNECTORS__GITHUB__API_BASE_URL=http://127.0.0.1:8083/api
+  COLLAB_HUB_API__CONNECTORS__GITHUB__API_BASE_URL=http://127.0.0.1:8083/api \
+  COLLAB_HUB_API__CONNECTORS__SHAREPOINT__BROKER_TOKEN_URL=http://127.0.0.1:8084/broker/token \
+  COLLAB_HUB_API__CONNECTORS__SHAREPOINT__API_BASE_URL=http://127.0.0.1:8084/v1.0
 
 # Bearer verification for tokens minted through the desktop front door. The
 # issuer must be the origin the token was ACTUALLY minted on -- the desktop
@@ -216,16 +230,18 @@ DESKTOP_OIDC_ENV := \
 KC_CONNECTOR_ENV := \
   COLLAB_HUB_API__CONNECTORS__GOOGLE__BROKER_TOKEN_URL=$(KC_URL)/realms/$(REALM)/broker/google/token \
   COLLAB_HUB_API__CONNECTORS__SLACK__BROKER_TOKEN_URL=$(KC_URL)/realms/$(REALM)/broker/slack/token \
-  COLLAB_HUB_API__CONNECTORS__GITHUB__BROKER_TOKEN_URL=$(KC_URL)/realms/$(REALM)/broker/github/token
+  COLLAB_HUB_API__CONNECTORS__GITHUB__BROKER_TOKEN_URL=$(KC_URL)/realms/$(REALM)/broker/github/token \
+  COLLAB_HUB_API__CONNECTORS__SHAREPOINT__BROKER_TOKEN_URL=$(KC_URL)/realms/$(REALM)/broker/microsoft/token
 
 .DEFAULT_GOAL := help
 .PHONY: help api api-watch api-pg api-oidc api-fakes api-full api-membership \
         api-desktop api-desktop-fakes hosts-check hub-proxy hub-proxy-down desktop-check \
         postgres services keycloak fakes up down destroy logs ps \
-        keycloak-admin realm-import broker-role idp-google idp-github idp-list \
+        keycloak-admin realm-import broker-role idp-google idp-github idp-microsoft idp-list \
         token sub whoami seed-org psql \
         kind-up kind-cluster kind-image kind-redeploy kind-forward kind-logs \
-        kind-smoke kind-down test lint clean op submit run-events controller models fake-model
+        kind-smoke kind-down test lint clean op submit run-events controller models fake-model \
+        registry api-registry cog-publish cog-install
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*?## "; \
@@ -314,9 +330,12 @@ run-retry: ## Ask for an ended run to run again (RUN=run-...)
 # controller records the runs it left unfinished `interrupted`. HEALTH_PORT serves /healthz and
 # /readyz. Each Cog gets the model the models block binds it to (`make models`). No limit on how
 # long an interaction takes: a Cog holding a session stays in one for as long as someone talks to it.
+# Each worker is told where the hub is (HUB_URL, `make api` by default), so it reserves and commits
+# its step's keyed claim there (/v1/claims) with its run token, and never acts twice.
 CONTROLLER_ID ?= dev
 ENVIRONMENT   ?= pixi
 HEALTH_PORT   ?=
+HUB_URL       ?= $(API_URL)
 MODELS        ?= $(LOCAL)/models.toml
 controller: models | $(LOCAL)/frames ## The run controller: picks up what /v1/runs and `make submit` record (TRACK, CONTROLLER_ID)
 	@[ "$(ENVIRONMENT)" = host ] || command -v pixi >/dev/null || { \
@@ -324,15 +343,18 @@ controller: models | $(LOCAL)/frames ## The run controller: picks up what /v1/ru
 	cd $(ROOT)/execution && uv run --quiet $(TRACK_EXTRA) python -m collab_hub_execution.controller \
 		--track $(TRACK) --id $(CONTROLLER_ID) $(foreach dir,$(subst :, ,$(COGS)),--packages $(dir)) \
 		--work-dir $(LOCAL)/runs --backend $(BACKEND) --location local --environment $(ENVIRONMENT) \
-		--interaction-timeout 0 --models $(MODELS) $(if $(HEALTH_PORT),--health-port $(HEALTH_PORT))
+		--interaction-timeout 0 --models $(MODELS) --registry-plain-http $(REGISTRY_HOST) --hub-url $(HUB_URL) \
+		$(if $(HEALTH_PORT),--health-port $(HEALTH_PORT))
 
-# The hub's models block, from COLLAB_MODEL_* (below): the one model the Hermes Cog is bound to. The
+# The hub's models block, from COLLAB_MODEL_* (below): the one served model, from which the inventory an
+# installed Cog's `resolve` sees is generated, and which the Hermes package run by name is bound to. The
 # key is never written here: the block names the variable it is in, which the controller reads.
-models: | $(LOCAL)/frames ## Write the models block the controller delivers from (.local/models.toml)
+models: | $(LOCAL)/frames ## Write the models block the controller generates its inventory from (.local/models.toml)
 	@{ printf '[models.default]\nprovider = "%s"\n' "$${COLLAB_MODEL_PROVIDER:-openai-compatible}"; \
 	   [ -z "$$COLLAB_MODEL_BASE_URL" ] || printf 'endpoint = "%s"\n' "$$COLLAB_MODEL_BASE_URL"; \
 	   [ -z "$$COLLAB_MODEL_NAME" ] || printf 'model = "%s"\n' "$$COLLAB_MODEL_NAME"; \
 	   [ -z "$$COLLAB_MODEL_API_KEY" ] || printf 'auth_ref = "env:COLLAB_MODEL_API_KEY"\n'; \
+	   printf 'locality = "%s"\n' "$${COLLAB_MODEL_LOCALITY:-external}"; \
 	   printf '\n[cogs]\nhermes = "default"\n'; } > $(MODELS)
 
 # The model the Hermes Cog calls: `make fake-model` by default. Point it at a real
@@ -356,6 +378,36 @@ fake-model: ## An OpenAI-compatible model that answers without one, for the Herm
 api-pg: postgres | $(LOCAL)/frames ## Starts Postgres, then the API: history, groups, orgs, tasks
 	cd $(API_DIR) && env $(BASE_ENV) $(DEV_AUTH_ENV) $(PG_ENV) $(RUNS_PACKAGES_ENV) uv run python -m collab_hub_api
 
+# Level 2 with the dev registry indexed into the catalog, so a Cog published with `make cog-publish` can be
+# installed by digest (`make cog-install`) and run from its artifact by `make controller TRACK=...`, which
+# pulls from the same registry (REGISTRY_PLAIN_HTTP). The indexer sweeps every ten seconds here.
+api-registry: postgres registry | $(LOCAL)/frames ## Level 2 plus the dev registry as a catalog source (make cog-publish, cog-install)
+	cd $(API_DIR) && env $(BASE_ENV) $(DEV_AUTH_ENV) $(PG_ENV) $(RUNS_PACKAGES_ENV) $(REGISTRY_ENV) \
+		uv run python -m collab_hub_api
+
+registry: ## Start the dev OCI registry (127.0.0.1:5050) Cogs are published to and installed from
+	$(COMPOSE) --profile registry up -d --wait registry
+
+# Publish a Cog package to the dev registry as cogs/<COG>:dev with the execution package's publisher, which
+# makes the artifact `nebi publish` makes (one layer per file, titled by its path). COG is a directory under
+# dev/cogs, cogs/ or examples/cog-local/cogs, or a path. Prints the pinned reference.
+COG ?= echo
+cog-publish: ## Publish a Cog package to the dev registry and print its pinned reference (COG=echo|hermes|hello|<path>)
+	@dir="$(COG)"; [ -d "$$dir" ] || for root in $(subst :, ,$(COGS)); do [ -d "$$root/$(COG)" ] && dir="$$root/$(COG)" && break; done; \
+	[ -d "$$dir" ] || { echo "no Cog package '$(COG)' under $(COGS)"; exit 1; }; \
+	staged=$$(mktemp -d) && trap 'rm -rf "$$staged"' EXIT && cp -R "$$dir"/. "$$staged"/ && rm -rf "$$staged"/.pixi && \
+	{ [ ! -f "$$dir/../fake_worker.py" ] || { cp "$$dir/../fake_worker.py" "$$staged"/ && \
+		cp -R $(ROOT)/worker/src/collab_hub_cog_worker "$$staged"/ && rm -rf "$$staged"/collab_hub_cog_worker/__pycache__; }; } && \
+	cd $(ROOT)/execution && COLLAB_REGISTRY_PLAIN_HTTP=$(REGISTRY_HOST) uv run --quiet python -m collab_hub_execution.artifacts \
+		publish "$$staged" $(REGISTRY_HOST)/cogs/$(notdir $(COG)):dev
+
+# Install a Cog on the hub by digest, through the run API, and wait for the controller to make it invokable.
+# At level 2 (`make api-registry`), COG is a catalog Cog id or a pinned reference from `make cog-publish`;
+# at level 1 (`make api`), PACKAGE=1 installs a package of the directory source by name.
+PACKAGE ?=
+cog-install: cli ## Install a Cog by digest and wait until it is invokable (COG=<cog id | reference>, PACKAGE=1 for a level-1 package)
+	$(CLI) --hub $(API_URL) cog install $(COG) $(if $(PACKAGE),--package) --wait
+
 # ---------------------------------------------------------------------------
 ## Level 3 — API with Keycloak (real bearer tokens, web surface, connectors)
 # ---------------------------------------------------------------------------
@@ -367,7 +419,7 @@ api-oidc: postgres keycloak | $(LOCAL)/frames ## API verifying real Keycloak bea
 # dev-auth shortcut cannot reach them -- it authenticates a subject without
 # ever producing a token to forward. This target therefore runs real Keycloak
 # verification and points only the provider APIs at the fakes.
-api-fakes: postgres keycloak fakes | $(LOCAL)/frames ## API + Keycloak + fake Google/Slack connector providers
+api-fakes: postgres keycloak fakes | $(LOCAL)/frames ## API + Keycloak + fake Google/Slack/GitHub/Graph connector providers
 	cd $(API_DIR) && env $(BASE_ENV) $(OIDC_ENV) $(PG_ENV) $(FAKE_CONNECTOR_ENV) \
 		uv run python -m collab_hub_api
 
@@ -468,8 +520,8 @@ keycloak: ## Start Keycloak and import the `nebari` realm
 	$(COMPOSE) --profile auth up -d --wait keycloak
 	@echo "Keycloak admin console: $(KC_URL)  ($(KC_ADMIN)/$(KC_ADMIN_PW))"
 
-fakes: ## Start the fake Google, Slack and GitHub providers
-	$(COMPOSE) --profile fakes up -d fake-google fake-slack fake-github
+fakes: ## Start the fake Google, Slack, GitHub and Microsoft Graph providers
+	$(COMPOSE) --profile fakes up -d fake-google fake-slack fake-github fake-graph
 
 up: services keycloak fakes ## Start every supporting service
 
@@ -546,6 +598,21 @@ idp-github: ## Create the GitHub IdP (GITHUB_CLIENT_ID= GITHUB_CLIENT_SECRET= re
 		-s 'config.defaultScope=user:email repo read:org read:project'
 	@echo "GitHub IdP created. Callback URL to register with GitHub:"
 	@echo "  $(KC_URL)/realms/$(REALM)/broker/github/endpoint"
+
+idp-microsoft: ## Create the Microsoft IdP for SharePoint (MICROSOFT_CLIENT_ID= MICROSOFT_CLIENT_SECRET= MICROSOFT_TENANT_ID= required)
+	@test -n "$(MICROSOFT_CLIENT_ID)" -a -n "$(MICROSOFT_CLIENT_SECRET)" -a -n "$(MICROSOFT_TENANT_ID)" || \
+		{ echo "MICROSOFT_CLIENT_ID, MICROSOFT_CLIENT_SECRET and MICROSOFT_TENANT_ID are required"; exit 1; }
+	$(KCADM) config credentials --server http://localhost:8080 \
+		--realm master --user $(KC_ADMIN) --password $(KC_ADMIN_PW)
+	$(KCADM) create identity-provider/instances -r $(REALM) \
+		-s alias=microsoft -s displayName=Microsoft -s providerId=microsoft -s enabled=true \
+		-s storeToken=true -s addReadTokenRoleOnCreate=true -s hideOnLogin=true -s linkOnly=true \
+		-s 'config.clientId=$(MICROSOFT_CLIENT_ID)' \
+		-s 'config.clientSecret=$(MICROSOFT_CLIENT_SECRET)' \
+		-s 'config.tenantId=$(MICROSOFT_TENANT_ID)' \
+		-s 'config.defaultScope=openid profile email offline_access User.Read Sites.Read.All Files.Read.All'
+	@echo "Microsoft IdP created (alias microsoft, used by the SharePoint connector). Redirect URI to register in Entra:"
+	@echo "  $(KC_URL)/realms/$(REALM)/broker/microsoft/endpoint"
 
 idp-list: ## List the realm's identity providers
 	$(KCADM) config credentials --server http://localhost:8080 \

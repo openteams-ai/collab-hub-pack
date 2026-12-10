@@ -122,7 +122,7 @@ CARRIERS: tuple[Carrier, ...] = (
     Carrier(
         id="frame.legacy_owner",
         location="frame metadata sidecar (S3 and local FS): legacy scalar `owner`",
-        written_by="pre-`owners` records, migrated on read by store.normalize_metadata",
+        written_by="pre-`owners` records, migrated on read by frames.codec.normalize_metadata",
         provenance=FOUND_HERE,
         acl=True,
     ),
@@ -457,7 +457,7 @@ def scan_frame_sidecar(
     model would refuse to load.
 
     The legacy ``owner`` scalar is promoted **exactly** where
-    ``store.normalize_metadata`` promotes it: only when the ``owners`` *key is
+    ``frames.codec.normalize_metadata`` promotes it: only when the ``owners`` *key is
     absent*. A sidecar holding ``{"owners": [], "owner": "alice"}`` is ownerless
     to the service, so it must be ownerless here too — reading it more
     generously would clear a frame that is already unmanageable. Where the two
@@ -496,7 +496,7 @@ def scan_frame_sidecar(
     if isinstance(legacy_owner, str) and legacy_owner.strip():
         record("frame.legacy_owner", "owner", legacy_owner)
         if "owners" not in metadata:
-            # Exactly store.normalize_metadata's condition: the scalar is
+            # Exactly frames.codec.normalize_metadata's condition: the scalar is
             # promoted only when there is no `owners` key at all.
             owners.append(legacy_owner)
         elif not owners:
@@ -620,7 +620,9 @@ def scan_s3_frames(result: ScanResult, s3) -> None:
             fallback_frame_id=parts[-2] if len(parts) >= 2 else key,
         )
         count += 1
-    result.coverage.append(SourceCoverage("frames (S3)", True, f"{count} frame sidecars in s3://{s3.bucket}/{s3.prefix}"))
+    result.coverage.append(
+        SourceCoverage("frames (S3)", True, f"{count} frame sidecars in s3://{s3.bucket}/{s3.prefix}")
+    )
 
 
 def scan_groups(result: ScanResult, db) -> None:
@@ -859,9 +861,7 @@ def scan_tasks(result: ScanResult, db) -> None:
 
     if db.table_exists("nexus_task_state"):
         count = 0
-        for row in db.iter_rows(
-            "SELECT org_id, workspace_id, owner_id, payload, updated_at FROM nexus_task_state"
-        ):
+        for row in db.iter_rows("SELECT org_id, workspace_id, owner_id, payload, updated_at FROM nexus_task_state"):
             count += 1
             org_id = str(row.get("org_id") or "")
             workspace_id = str(row.get("workspace_id") or "")

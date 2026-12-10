@@ -6,8 +6,15 @@ dev/.cache/
 
 # Helm
 .chart-parity-*/
+
+# scripts/cog-serve-e2e/run.sh scratch (removed on exit)
+.cog-serve-e2e.*/
 examples/wrap-existing-chart/chart/charts/
 *.tgz
+
+# Release tooling (scripts/release/semantic-release)
+scripts/release/semantic-release/node_modules/
+.next-release
 
 # Python
 __pycache__/
@@ -36,3 +43,9 @@ CLAUDE.md
 
 # Local development scratch state (dev/Makefile)
 dev/.local/
+
+# The pixi environments of the fake Cog packages
+dev/cogs/*/.pixi/
+examples/*/cogs/*/.pixi/
+cogs/*/.pixi/
+examples/*/.local/

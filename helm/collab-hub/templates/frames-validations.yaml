@@ -1,4 +1,4 @@
-{{- /* Standalone exposure (issue #60). These fail the render rather than the
+{{- /* Standalone exposure. These fail the render rather than the
 deployment: an Ingress that publishes an unauthenticated surface is not
 something to discover from the outside. */}}
 {{- if .Values.api.ingress.enabled }}
@@ -276,6 +276,19 @@ crash-looping pod. "single" is membership resolution plus auto-admission
 {{- end }}
 {{- if not (or .Values.frames.postgres.url .Values.frames.postgres.existingSecret) }}
 {{- fail (printf "frames.auth.orgSource=%s requires the shared frames.postgres.url (or frames.postgres.existingSecret): membership is an authorization input, so with no database every authenticated request would answer 503." $orgSource) }}
+{{- end }}
+{{- end }}
+{{- /*
+The membership API for add-on services (issue #270) answers from
+collab_org_members, so it mirrors make_app's startup checks: organizations must
+come from membership rows, and service tokens must be verifiable.
+*/}}
+{{- if (dig "membershipApi" "clientIds" list (.Values.frames | default dict)) }}
+{{- if not (or (eq $orgSource "membership") (eq $orgSource "single")) }}
+{{- fail "frames.membershipApi.clientIds requires frames.auth.orgSource=membership or single: under claims the hub does not read collab_org_members, so the membership API would describe a tenancy the hub does not enforce." }}
+{{- end }}
+{{- if not .Values.frames.auth.bearer.jwksUrl }}
+{{- fail "frames.membershipApi.clientIds requires frames.auth.bearer.jwksUrl: add-on service tokens are verified against the realm's signing keys." }}
 {{- end }}
 {{- end }}
 {{- /*

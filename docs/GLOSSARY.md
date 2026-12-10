@@ -80,6 +80,14 @@ prompts, and receives streamed updates and permission requests. The worker
 SDK's first harness adapter speaks ACP, so any harness that implements it
 can be wrapped without new adapter code. (ADR-0002 D5.)
 
+**Agent location.** Where a Cog's worker runs, relative to the run
+controller: `local` (a process on the controller's host) or `remote` (a
+workload on a cluster). One configuration value; the lifecycle runner drives
+both through the same executor interface and the same seam, and one
+conformance suite holds them to the same behaviour. Not *locality*, which is
+where a satisfier runs, nor the *run target*, which is where Collab sends a
+run. (ADR-0002 D12.)
+
 **Binding record.** The output of resolution: which pinned model, which
 endpoint, which harness, which evidence — the identity that every result
 envelope and every Track entry carries. Credentials appear in a binding
@@ -116,6 +124,10 @@ while a run waits at a Gate, several replicas) with an outcome that depends
 on the backend: on `dbos` and `temporal` the run resumes and no step runs
 on two replicas at once; on `none` the run ends `interrupted` and is never
 resumed. Passing both is what makes a backend swappable. (ADR-0002 D1–D2.)
+A third, the *location suite*, is shared by every agent location instead:
+materialize, ready, an `/invoke` round trip, teardown, a cancel
+mid-interaction, two workers at once, and a controller killed with a worker
+in flight. (ADR-0002 D12.)
 
 **Contract check.** A Cog's own in-package validation of its declared
 contract (schema, grounding, citation, identity), self-reported in the
@@ -150,8 +162,9 @@ hosting environment. (Cog-execution README; seam note.)
 
 **Executor.** The component that materializes and tears down Cog workers
 on some substrate (Kubernetes is the default implementation). Pluggable;
-no raw cluster primitives leak past it into orchestration. (ADR-0001 D5,
-invariant 2.)
+no raw cluster primitives leak past it into orchestration. Which one a
+runner uses is its *agent location*; an executor holds no lifecycle logic.
+(ADR-0001 D5, invariant 2; ADR-0002 D12, invariant 6.)
 
 **Grant.** A user's standing, revocable permission for Cogs to use one
 connector, with given scopes, on that user's behalf when no request of
@@ -161,8 +174,11 @@ issue #8.)
 
 **Harness adapter.** The part of the worker SDK that drives one kind of
 harness — an ACP agent over stdio, or a direct OpenAI-compatible model
-call — behind one interface (`start`, `interact`, `cancel`, `close`). The
-SDK turns what an adapter returns into a result envelope. (ADR-0002 D5.)
+call — behind one interface (`start`, `interact`, `cancel`, `close`,
+`alive`). The SDK turns what an adapter returns into a result envelope, hands
+it the step's Frames and the binding's limits, and fails an interaction with
+an envelope code when the adapter signals a failure. (ADR-0002 D5;
+[`worker/README.md`](../worker/README.md).)
 
 **Hosting environment.** The place a Cog is installed and run — the hub,
 or later a desktop. It owns the lifecycle entry points, offers the
@@ -196,14 +212,25 @@ so a committed claim answers instead of the work running again. (ADR-0002 D2;
 
 **Keyed claim.** How a step executed again within the same attempt avoids
 repeating a side effect: each interaction carries an idempotency key for its
-step attempt, the first writer of a key records its envelope, and a later
-invocation with that key gets the envelope back instead of acting again. An
-attempt lasts until its outcome is on the Track, so the claim covers a
-durable backend resuming after a crash, and a retry of a run interrupted
-before that step's outcome was recorded. A step whose failure was recorded
-runs again on retry, as a new attempt with a new key. Not a lease: it does
-not decide who runs a step, only that one attempt acts once. (ADR-0002 D1;
-issue #1.)
+step attempt; the worker *reserves* the key on the hub before it acts and
+*commits* its envelope after, and a later invocation with that key gets the
+envelope back instead of acting again. A key reserved by a worker that was
+lost before committing leaves the step *outcome-unknown*: nothing acts on it
+again, and a person reconciles it. An attempt lasts until its outcome is on
+the Track, so the claim covers a durable backend resuming after a crash, and a
+retry of a run interrupted before that step's outcome was recorded. A step
+whose failure was recorded runs again on retry, as a new attempt with a new
+key. Not a lease: it does not decide who runs a step, only that one attempt
+acts once. The hub serves it to workers as `/v1/claims`, authorized by the run
+token ([the seam](cog-execution/op-cog-seam.md#the-keyed-claim)). (ADR-0002
+D1; issue #1.)
+
+**Outcome-unknown.** The state of a step attempt whose worker reserved its key
+and was lost before committing its result: its side effect may have happened.
+The step fails with that code, the run API refuses to retry the run, and a
+platform operator settles what the worker did and records it
+(`collab-hub run reconcile`, the `outcome_reconciled` event on the Track);
+the run is then retried as a new attempt. ([states](cog-execution/states.md).)
 
 **Lifecycle runner.** The one component that runs a Cog's lifecycle —
 resolve, materialize, interact, read the envelope, Guards, Gate, idle or
@@ -216,6 +243,13 @@ in-cluster, on-prem, or an external provider. A bind-time constraint that
 resolution enforces so data stays where policy allows; the sensitivity
 model generalizes it. (Sensitivity doc.)
 
+**Local worker.** A Cog worker at the `local` agent location: the Cog
+package's `serve` task, run as a process on the controller's host in the
+package's own pixi environment, listening on a loopback port the executor
+chose. It is given its environment and nothing else of its controller, and it
+cannot outlive it: its launcher kills its process group when the controller
+lets go of it or dies. For development and the desktop. (ADR-0002 D12.)
+
 **Materialize / worker.** To materialize a Cog is to bring up a running
 instance of its `serve` entry point where the hub can reach it — on
 Kubernetes, a pod behind a Service. That running instance is a **worker**.
@@ -226,6 +260,14 @@ cog-execution README.)
 **Nebi.** The package manager for Cogs: `nebi pull` installs a Cog's
 files, `nebi run` executes one of its entry points, and publishing goes
 through Nebi to an OCI registry the hub indexes. (ADR-0001 D6.)
+
+**Remote worker.** A Cog worker at the `remote` agent location: a Deployment
+and a Service the run controller makes on its own cluster, of the hub's image
+running the Cog package's `serve` task, reached over service DNS through the
+same seam as a local worker, with no ServiceAccount token and a NetworkPolicy
+admitting only the controller. It outlives a controller that dies, and is
+reaped by name by the next controller to find its run. What a Kubernetes hub
+always runs. (ADR-0002 D12.)
 
 **Result envelope.** The structured return of a usage entry point: `ok`,
 `payload`, `problems`, `binding`, plus usage and timing — exactly what
@@ -239,15 +281,47 @@ and reads its Track, and never calls the executor. On the user's machine,
 the local run host plays the same role. (ADR-0002 D4, D6; ADR-0001
 invariant 2; issue #6.)
 
-**Run pickup.** Under `none`, how exactly one run controller starts a
-submitted run: an atomic pickup record. The run then belongs to that
-controller, and ends `interrupted` if the controller stops. `dbos` and
-`temporal` replace pickup with their own queues. (ADR-0002 D4.)
+**Turn.** One exchange with a Cog whose step holds a session: a client's
+text, recorded on the run's Track by the API, delivered by the run controller
+to the Cog's worker (`POST /turn`), and the worker's answer recorded beside it.
+`collab-hub run say` asks one; `collab-hub run connect` turns each prompt of
+an ACP client into one. (`docs/cog-execution/runs.md`.)
+
+**Run intent.** What a client asked of a run, recorded on its Track by the
+API for the run controller to act on: `op_submitted`, `cancel_requested`,
+`turn_requested` and `decision_requested`.
+The API writes intent and reads status; it never calls the controller.
+(ADR-0002 D4.)
+
+**Run index.** The Track's one-row-per-run projection, derived by the store
+from a run's events in the same transaction as any event that moves it:
+status, organization, when submitted and last moved, and whether a retry is
+asked for. A listing or a controller's pass reads it instead of every Track;
+status still comes from the Track, through the run machine. (ADR-0002 D3,
+`docs/cog-execution/track.md`.)
+
+**Run pickup.** How exactly one of several run controllers starts a
+submitted run, under every backend: `run_picked_up`, naming the controller,
+written only if nobody picked the run up first. Under `none` the run then
+belongs to that controller, which alone advances it, and ends `interrupted`
+when the controller next starts after stopping; under `dbos` and `temporal` the
+engine takes ownership after pickup. (ADR-0002 D4,
+`docs/cog-execution/runs.md`.)
+
+**Run controller id.** The name a run controller holds while it runs and
+records on each run it picks up: the same across its restarts, so a restarted
+controller takes its runs back, and different between replicas.
 
 **Run target.** Where Collab sends a run: the hub, or the local host on the
 user's machine. Both serve the same run API. Placement chooses the target,
 and a run bound to local-only resources never reaches the hub. (ADR-0002
 D6–D7.)
+
+**Run token.** The credential of one materialized worker: minted by the
+controller when it materializes the worker, delivered in the worker's
+environment, expired when the worker is torn down. The controller presents it
+to the worker's `/invoke`, and the worker presents it to the hub endpoints it
+calls. Only its hash is recorded, on the run's Track. (ADR-0002 D12.)
 
 **Satisfier / resolution.** A Cog declares what it `requires` (a model
 capability, a harness, a connector); a *satisfier* is something in the
@@ -276,8 +350,10 @@ attempt** under the keyed claim: `INVOKED`, `RESERVED`, `COMMITTED`,
 the run machine. Each state is described in
 [states](cog-execution/states.md). (ADR-0002 D11; ADR-0001 invariant 3.)
 
-**Worker SDK.** An optional library that implements the worker side of the
-seam once — `/invoke` returning an envelope, the health probe, the keyed
-claim, the binding, cancellation, usage — and hands each interaction to a
-harness adapter. A Cog may use it; the hub requires only the seam and never
-imports the SDK. (ADR-0002 D5.)
+**Worker SDK.** An optional library, `collab-hub-cog-worker` under
+[`worker/`](../worker/README.md), that implements the worker side of the seam
+once — `/invoke` returning an envelope, the health probe, sessions and turns,
+the binding with the model's limits, the step's Frames, cancellation, usage,
+the `/invoke` authentication hook and the keyed claim's client — and hands
+each interaction to a harness adapter. A Cog may use it;
+the hub requires only the seam and never imports the SDK. (ADR-0002 D5.)

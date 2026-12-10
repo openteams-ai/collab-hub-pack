@@ -2,6 +2,7 @@
 #
 # Started through dev/Makefile, never by hand:
 #
+#   make postgres   postgres                    (no profile)
 #   make services   postgres + s3               (no profile)
 #   make keycloak   + keycloak                  (profile: auth)
 #   make fakes      + fake Google/Slack         (profile: fakes)
@@ -18,7 +19,7 @@ services:
   # Without it those endpoints answer 503 rather than failing loudly, so it is
   # the first thing to start when something "works but returns nothing".
   postgres:
-    image: postgres:16.4-alpine
+    image: postgres:16.16-alpine
     environment:
       POSTGRES_USER: collab
       POSTGRES_PASSWORD: collab
@@ -41,7 +42,7 @@ services:
   # is maintained, Apache-2.0, pullable without an account, and speaks the part of
   # S3 the frame store uses — conditional writes (`If-Match`) included.
   s3:
-    image: chrislusf/seaweedfs:4.47
+    image: chrislusf/seaweedfs:4.55
     # One process serves the master, a volume server, the filer and the S3 API.
     # `-volume.max` has to leave room for the volumes the filer grows on first
     # write; too low and a PUT fails with "no writable volumes".
@@ -63,7 +64,7 @@ services:
   # One-shot: create the bucket the API expects, then exit. The AWS CLI speaks to
   # any S3, so nothing here is tied to the server that serves it.
   s3-init:
-    image: amazon/aws-cli:2.37.3
+    image: amazon/aws-cli:2.42.5
     depends_on:
       s3:
         condition: service_healthy
@@ -85,7 +86,7 @@ services:
   # Google or GitHub identity provider you wire up by hand survives
   # `make down` the same way Postgres rows do; `make destroy` is what resets.
   keycloak:
-    image: quay.io/keycloak/keycloak:26.2
+    image: quay.io/keycloak/keycloak:26.8
     profiles: ["auth"]
     command: ["start-dev", "--import-realm"]
     environment:
@@ -123,8 +124,10 @@ services:
       # The image ships no curl, so this is Keycloak's own documented probe:
       # open the management port by hand and read the response. It needs bash
       # (/dev/tcp is not POSIX), which is named explicitly rather than relying
-      # on this image's /bin/sh happening to be a bash symlink.
-      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\\nHost: localhost\\nConnection: close\\n\\n' >&3 && cat <&3 | grep -q '\"status\": \"UP\"'"]
+      # on this image's /bin/sh happening to be a bash symlink. The request
+      # lines end in CRLF, as HTTP requires: since 26.8 the management
+      # interface answers bare-LF requests with 400 Bad Request.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && cat <&3 | grep -q '\"status\": \"UP\"'"]
       interval: 5s
       timeout: 5s
       retries: 40
@@ -153,7 +156,7 @@ services:
   # Stand-ins for Google and Slack. Same files the kind smoke tests use, so a
   # smoke that passes here passes there. Stdlib only — no image build.
   fake-google:
-    image: python:3.14-slim
+    image: python:3.15-slim
     profiles: ["fakes"]
     command: ["python", "/app/fake_google_drive_app.py"]
     working_dir: /app
@@ -163,7 +166,7 @@ services:
       - ../scripts/testdata:/app:ro
 
   fake-slack:
-    image: python:3.14-slim
+    image: python:3.15-slim
     profiles: ["fakes"]
     command: ["python", "/app/fake_slack_app.py"]
     working_dir: /app
@@ -173,12 +176,35 @@ services:
       - ../scripts/testdata:/app:ro
 
   fake-github:
-    image: python:3.14-slim
+    image: python:3.15-slim
     profiles: ["fakes"]
     command: ["python", "/app/fake_github_app.py"]
     working_dir: /app
     ports:
       - "127.0.0.1:8083:8000"
+    volumes:
+      - ../scripts/testdata:/app:ro
+
+  # Fake Microsoft Graph for the SharePoint connector. Its /content redirects
+  # must point at the origin the API (on your machine) reaches it through, hence
+  # --public-url with the published port.
+  fake-graph:
+    image: python:3.15-slim
+    profiles: ["fakes"]
+    command:
+      [
+        "python",
+        "/app/fake_graph_app.py",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--public-url",
+        "http://127.0.0.1:8084",
+      ]
+    working_dir: /app
+    ports:
+      - "127.0.0.1:8084:8000"
     volumes:
       - ../scripts/testdata:/app:ro
 

@@ -4,19 +4,50 @@ This package is a reference implementation for local integration and discovery.
 Python interfaces, the `/invoke` protocol, and Track event schemas may change
 without backward compatibility guarantees.
 
-## Execution and recovery
+## Running, stopping, and what a restart does
 
-`submit()`, `decide()`, and `retry()` run synchronously until the run completes,
-fails, or waits at a Gate, and return the run's state. The Track stores recovery
-state. After a process restart, a caller must resubmit the same incomplete Op;
-there is no background recovery loop. A run `WAITING_AT_GATE` waits for
-`decide()`; once a decision is recorded the run is `RUNNING` again, so a crash
-before the run advances resumes on the next submit.
+`LifecycleRunner` runs Ops on the durability backend its `backend` setting
+names — `none`, `dbos` or `temporal`; only `none` is built, and the other two
+are refused when the runner is constructed. `submit()`, `decide()` and
+`retry()` run synchronously until the run completes, fails, waits at a Gate or
+is cancelled, and return the run's state.
 
-Only one caller may advance a run at a time. The submission index does not
-serialize advancement. Idempotency keys survive engine recovery, but the
-reference worker does not persist results across pod replacement, so completed
-side effects may repeat.
+**`none` keeps nothing across a restart.** When a host starts, it calls
+`start()`, which records every run the Track shows running or waiting at a
+Gate — one a stopped host left behind — as `INTERRUPTED`, and returns their
+ids. Such a run is never resumed: submitting it again returns its state, and it
+continues only through `retry()`, which continues the attempt that was in
+flight under its idempotency key. A run waiting at a Gate cannot survive a
+restart either (decision 3 of the plan): once interrupted, its retry runs the
+escalated step again. Submitting a run that was submitted and never picked up
+starts it. See [`docs/cog-execution/runs.md`](../docs/cog-execution/runs.md).
+
+**`cancel(run_id, actor=...)`** ends a run `CANCELLED` and records the actor. A
+run this host is advancing is cancelled at its next step boundary: its live
+worker is torn down at once, a worker still being brought up is torn down
+before it is invoked, and the call advancing it records `cancelled` without
+keeping the result of an interaction that was in flight. A run that is
+submitted, running or waiting at a Gate and not advancing here is cancelled at
+once; an ended run cannot be, even one that ends while the request is on its
+way. A worker the cancel could not tear down is tried again, and recorded as a
+`step_failed` with `TeardownFailed` beside `cancelled` if that fails too.
+
+Every call that moves a run claims it first, so two calls in one host never
+move one run at once: a second `submit` waits for the first to write the
+submission, is refused if its Op differs, and otherwise returns the status; a
+second `retry` or `decide` is refused; and `start()` leaves a claimed run alone. See
+[`docs/cog-execution/runs.md`](../docs/cog-execution/runs.md#one-run-one-call-at-a-time).
+
+A runner named for a controller (`controller=`) shares its Track with other
+controllers: it picks a run up only if nobody has, moves only the runs it
+picked up, and `start()` interrupts only those, reaping their workers left
+alive. An unnamed runner is a host alone on its Track, and `start()` takes
+every unfinished run as its own. A worker honours its attempt's idempotency
+key through the keyed claim (`collab_hub_execution.claims`): it reserves the
+key on the hub before it acts and commits its envelope after, so a retried
+attempt is answered with the envelope it already produced, and one whose
+worker was lost between acting and committing ends `outcome-unknown`, which
+`retry()` refuses until a person reconciles it (`intents.reconcile_outcome`).
 
 `retry()` starts a new attempt for a failed run. Completed runs and runs that
 exhausted their duration, token, or cost budget cannot be retried; start a new
@@ -24,6 +55,57 @@ run with a new id. (The run machine allows a retry after a budget stop as a new
 budget epoch; the engine does not offer it until #4 builds epochs.) Budgets are
 not reset by retrying. Duration is checked at step boundaries; it does not interrupt an interaction already in progress.
 Token and cost accounting happens after an interaction and can overshoot.
+
+## The run controller and intents
+
+`collab-hub-run-controller --track FILE_OR_URL --id NAME --packages DIR --work-dir DIR [--models FILE] [--hub-url URL]`
+(or `python -m collab_hub_execution.controller`) is the process that advances
+runs (ADR-0002 D4). It watches a Track, a SQLite file or Postgres (install the
+`postgres` extra), picks up each run that was submitted and not picked up, and
+delivers what was asked of the runs it owns: cancels, turns, and decisions on
+Gates. Several controllers share a Track, each under its own id, and one picks
+up each run. `--models` is the hub's `models:` block (`binding.ModelsBlock`),
+`--health-port` serves `/healthz` and `/readyz`, and `--hub-url` is where a
+worker reaches the hub's claim routes with its run token (`COLLAB_HUB_URL`).
+`collab_hub_execution.intents` is the other half, used by the hub's API:
+`submit()`, `request_cancel()`, `request_turn()`, `request_decision()` and
+`request_retry()` record what a client asked for, `reconcile_outcome()` what a
+person settled of a step that ended `outcome-unknown` (on the Track and, given
+the claim store, on the attempt's claim), and `describe()` and
+`list_runs()` read runs back, each step with its state and its output, and the
+controller that owns it. The claim stores the API serves (`claims`) are the
+third: in memory, SQLite in the Track's file, Postgres beside the hub's Track. Neither half calls the other; the Track is all they share. See
+[`docs/cog-execution/runs.md`](../docs/cog-execution/runs.md#the-run-controller-and-the-run-api).
+
+## The lifecycle runner
+
+The lifecycle lives in `LifecycleRunner` (`collab_hub_execution.runner`), as
+plain step functions registered in `STEP_FUNCTIONS`, in the order an attempt
+reaches them: `resolve` names the step attempt and its idempotency key,
+`materialize` brings up its worker, `interact` invokes the entry point,
+`read_envelope` checks the answer and accounts for its usage, and `teardown`
+releases the worker, whatever happened, since it is one-shot. Only then does
+the step end: `fail` when it produced no result; otherwise `evaluate_gate` asks
+the step's Gate, which leads to `complete` or `escalate`. Outside an attempt,
+`complete_approved` completes a step from an approved escalation, and
+`stop_for_budget` stops a run at a boundary its budget has passed. Each step function moves the state machines below by their
+transitions and writes the records they return; none assigns a state itself.
+
+`LifecycleRunner` implements the `WorkflowEngine` contract (`submit`, `decide`,
+`retry`, `cancel`, `observe`, `open_escalation`) itself; `DurableWorkflowEngine`,
+which recovered runs by replaying the Track on a resubmit, is gone with that
+recovery. The step functions are sequenced by the runner's driver (`_advance`),
+which is lifecycle logic too: it picks the run up and completes it, skips
+completed steps, completes an approved escalation, checks and consumes the
+budget at step boundaries, maps a failure to the attempt's outcome, and ends a
+run cancelled at a step boundary. Every durability backend (ADR-0002 D1,
+`collab_hub_execution.backends`) shares that one driver: the driver hands each
+step function to `DurabilityBackend.run_step`, and the backend decides only how
+it is scheduled and whether its result is checkpointed. `none` calls it in
+process. Callers never import a backend; the `backend` setting is the only
+switch. The Op and the seam's types —
+`OpDefinition`, `OpStep`, `CogWorker`, `CogExecutor`, `InMemoryCogExecutor` —
+are in `collab_hub_execution.ops`.
 
 ## States
 
@@ -33,8 +115,8 @@ built on the state pattern: a Cog's install (`CogInstall`), a worker
 (`Run`). Each state is a class behind its machine's interface; the context
 object delegates every event to its current state, and an event the state does
 not accept raises `InvalidTransition`, naming both. Transitions are pure: an
-event returns a `Transition(after, records)` and the engine writes the records
-to the Track. The states, their transitions and what each records are
+event returns a `Transition(after, records)` and the lifecycle runner writes the
+records to the Track. The states, their transitions and what each records are
 [`docs/cog-execution/states.md`](../docs/cog-execution/states.md), which a test
 holds to the code.
 
@@ -182,6 +264,35 @@ independent metering or hard per-request caps.
 
 ## Workers
 
+Where a worker runs is the runner's `location` setting, `local` or `remote`
+(ADR-0002 D12); only `local` is built behind the switch, and `remote` is
+refused until Phase 22:
+
+```python
+LifecycleRunner(track=track, location="local", location_settings={
+    "packages": ["dev/cogs"],      # directories Cog packages are found under
+    "allow": ["echo"],             # the names that may run; every package when omitted
+    "work_dir": "dev/.local/runs", # each worker's stdout and stderr, per run
+})
+```
+
+A local worker is the package's `serve` task (`pixi.toml`, `[tasks]`), run in
+the package's own pixi environment on a loopback port the executor chooses. It
+is told where to listen (`COLLAB_COG_HOST`, `COLLAB_COG_PORT`), which Cog and
+run it is (`COLLAB_COG_ID`, `COLLAB_RUN_ID`), its run token
+(`COLLAB_RUN_TOKEN`), which the controller presents as a bearer token on
+`/invoke`, and where the hub is (`COLLAB_HUB_URL`, from `hub_url`), where it
+reserves and commits its step's keyed claim with that token. What a binding delivers is asked per worker (`deliver`, a function of
+the Cog, the run and the instance) and reaches that worker alone. A package
+needs its `pixi.lock`, and neither it nor the manifest may be a symbolic link.
+It inherits nothing else of the controller's environment, and it is
+killed with its whole process group at teardown, or when the controller dies.
+The Track records `worker_started` (where it ran, and the hash of its token)
+and `worker_stopped`. An executor may still be handed to the runner directly
+(`executor=`), which is how the in-memory executor of the tests and the
+Kubernetes executor are used today. See
+[`docs/cog-execution/runs.md`](../docs/cog-execution/runs.md#agent-locations).
+
 A step that is sent back receives its original `input` and, separately, the
 findings as `signal`. The field is absent until a send back; an empty list of
 findings is still a signal. In-memory handlers that are sent back need a
@@ -202,3 +313,6 @@ request; an HTTP failure does not prove that a side effect did not occur.
 Run `uv run --group test pytest` from this directory. Set `TEST_POSTGRES_URL`
 to a disposable database to include the Postgres tests; they recreate Track
 tables. The kind workflow also exercises the worker transport and resume path.
+The location tests start real worker processes from the fake Cog packages of
+`dev/cogs/`, under the test interpreter; the one that runs a package in its
+pixi environment is skipped unless `pixi` is on `PATH`.

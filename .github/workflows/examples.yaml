@@ -1,0 +1,95 @@
+name: Examples
+
+# Runs each example under examples/ end to end, the way its README walks through
+# it. examples/cog-local starts Postgres and Keycloak, signs in with the CLI,
+# launches the Hermes Cog against the fake model, talks to it over ACP and from
+# the CLI, and stops it. Hermes's environment is about 400 MB, so this is its
+# own workflow, run when something the example uses changes, rather than a step
+# of dev-env.yaml. Fork-safe: no secrets, read-only checkout.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "examples/**"
+      - "cogs/**"
+      - "worker/**"
+      - "cli/**"
+      - "api/**"
+      - "execution/**"
+      - "dev/**"
+      - ".github/workflows/examples.yaml"
+  pull_request:
+    paths:
+      - "examples/**"
+      - "cogs/**"
+      - "worker/**"
+      - "cli/**"
+      - "api/**"
+      - "execution/**"
+      - "dev/**"
+      - ".github/workflows/examples.yaml"
+
+concurrency:
+  group: examples-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# uv uses only uv-managed CPython builds here, never the runner's system
+# Python: a system 3.14 (ubuntu-26.04 ships 3.14.4) would satisfy a 3.14
+# request without CPython's ssl eMudhra denylist (#285).
+env:
+  UV_PYTHON_PREFERENCE: only-managed
+
+jobs:
+  cog-local:
+    name: examples/cog-local (Hermes, Toad's path over ACP)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version-file: .github/uv.toml
+          require-checksums: true
+
+      - name: Pixi version
+        id: pixi
+        run: echo "version=$(cat .github/pixi-version)" >> "$GITHUB_OUTPUT"
+
+      - name: Install pixi
+        uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: ${{ steps.pixi.outputs.version }}
+          run-install: false
+
+      # Every Cog lock must still satisfy its manifest (the Python floor that
+      # keeps the eMudhra-hardened 3.12.16, #285, among the rest): `pixi
+      # install` below would otherwise re-solve a stale lock quietly.
+      - name: Cog locks match their manifests
+        run: |
+          for manifest in cogs/hermes/pixi.toml dev/cogs/*/pixi.toml examples/cog-local/cogs/hello/pixi.toml; do
+            echo "pixi lock --check --manifest-path $manifest"
+            pixi lock --check --manifest-path "$manifest"
+          done
+
+      - name: Hermes's environment
+        run: pixi install --manifest-path cogs/hermes/pixi.toml
+
+      - name: make demo -- sign in, launch Hermes, list it, talk to it over ACP, stop it
+        run: make -C examples/cog-local demo PORT=8017
+
+      - name: Logs on failure
+        if: failure()
+        run: |
+          # coreutils by path: the pixi on PATH shadows `tail` with one that reads `-40` as a flag.
+          /usr/bin/tail -n 40 examples/cog-local/.local/*.log || true
+          find dev/.local/runs -name stderr.log -exec /usr/bin/tail -n 20 {} + || true
+
+      - name: Stop the containers
+        if: always()
+        run: make -C dev down || true

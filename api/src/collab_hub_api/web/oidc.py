@@ -23,16 +23,30 @@ from __future__ import annotations
 
 import base64
 import secrets
+import time
 from hashlib import sha256
 from urllib.parse import urlencode, urlsplit
 
 import httpx
 
-from ..frames.auth import TokenDecodeError, decode_verified_jwt
+from ..frames.auth import ACCEPTED_JWT_ALGORITHMS, TokenDecodeError, decode_verified_jwt
 
 AUTHORIZE_ENDPOINT = "/protocol/openid-connect/auth"
 TOKEN_ENDPOINT = "/protocol/openid-connect/token"
 JWKS_ENDPOINT = "/protocol/openid-connect/certs"
+LOGOUT_ENDPOINT = "/protocol/openid-connect/logout"
+
+BACKCHANNEL_LOGOUT_EVENT = "http://schemas.openid.net/event/backchannel-logout"
+"""The ``events`` member that makes a JWT a logout token (Back-Channel Logout 1.0, 2.4)."""
+
+LOGOUT_TOKEN_MAX_AGE_SECONDS = 600
+"""A logout token issued longer ago than this is refused.
+
+The specification asks for the ``iat`` to be "recent" and leaves the bound to
+the relying party. Keycloak sends the token the moment the realm session ends,
+so ten minutes is generous for delivery and still keeps a captured token from
+being useful for long. Replaying one inside the window only ends a session
+that has already ended."""
 
 TOKEN_REQUEST_TIMEOUT_SECONDS = 10.0
 """Socket timeout for the code exchange. Sign-in is interactive: a person is
@@ -79,9 +93,69 @@ def _invalid_port_reason(url: str) -> str | None:
     """
 
     try:
-        urlsplit(url).port
+        port = urlsplit(url).port
     except ValueError:
         return "its port is not a number"
+    if port == 0:
+        # Parses, but browsers refuse to connect to it and nothing listens on
+        # it: a URL that can never be reached is a misconfiguration.
+        return "its port is 0"
+    return None
+
+
+def _unrenderable_character_reason(url: str) -> str | None:
+    """Why ``url`` holds a character no URL may carry, checked on the raw string.
+
+    ``urlsplit`` silently drops leading C0 bytes, so a value such as
+    ``"\x00https://..."`` parses as a clean URL while the raw bytes land
+    wherever the string is written -- an ``href``, a redirect, an endpoint.
+    Every URL check in this module therefore refuses control, non-printable
+    and whitespace characters here, before anything is parsed.
+    """
+
+    if any(not ch.isprintable() for ch in url):
+        return "it contains a control or non-printable character"
+    if any(ch.isspace() for ch in url):
+        return "it contains whitespace"
+    return None
+
+
+def invalid_link_url_reason(url: str) -> str | None:
+    """Why ``url`` cannot be rendered as a link the surface vouches for, or ``None``.
+
+    The surface writes this value into an ``href`` on every signed-in page,
+    so it follows the same rules as the realm URL and ``public_base_url``,
+    except that a query and fragment are allowed (see below): absolute,
+    ``http(s)``, a real host, a usable port (not 0), no credentials, and
+    plain ``http://`` only on loopback -- a billing page reached over
+    cleartext is a page whose session can be hijacked on the way. Unlike
+    :func:`invalid_realm_url_reason`, a query and fragment are allowed: nothing
+    is appended to a link, so they cannot swallow anything.
+
+    Control and non-printable characters are refused on the exact string
+    that will be rendered, not on ``urlsplit``'s view of it
+    (:func:`_unrenderable_character_reason`).
+    """
+
+    character_reason = _unrenderable_character_reason(url)
+    if character_reason:
+        return character_reason
+    try:
+        parts = urlsplit(url)
+        parts.port
+    except ValueError:
+        return "its host or port cannot be parsed"
+    port_reason = _invalid_port_reason(url)
+    if port_reason:
+        return port_reason
+    if parts.scheme not in ("http", "https"):
+        return "it must start with http:// or https://"
+    if not parts.hostname:
+        return "it names no host"
+    if parts.username is not None or parts.password is not None:
+        return "it must not embed credentials"
+    if parts.scheme == "http" and not _is_loopback(parts.netloc):
+        return "it uses plain http:// to a non-loopback host"
     return None
 
 
@@ -120,8 +194,14 @@ def invalid_realm_url_reason(url: str) -> str | None:
     appended endpoint path.
 
     Transport is part of "usable": see :func:`insecure_transport_reason`.
+    Control characters are refused on the raw string first, for the reason
+    :func:`_unrenderable_character_reason` records: a leading NUL would
+    otherwise parse away and ride into every derived endpoint.
     """
 
+    character_reason = _unrenderable_character_reason(url)
+    if character_reason:
+        return character_reason
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https"):
         return "it must start with http:// or https://"
@@ -147,6 +227,37 @@ def realm_endpoints(issuer_url: str) -> tuple[str, str, str]:
         f"{realm}{TOKEN_ENDPOINT}",
         f"{realm}{JWKS_ENDPOINT}",
     )
+
+
+def realm_logout_endpoint(issuer_url: str) -> str:
+    """The realm's RP-initiated logout endpoint for a validated realm URL.
+
+    Derived the way :func:`realm_endpoints` derives the others, and kept out
+    of that tuple so its callers do not change shape.
+    """
+
+    return f"{issuer_url.rstrip('/')}{LOGOUT_ENDPOINT}"
+
+
+def logout_url(
+    *,
+    logout_endpoint: str,
+    client_id: str,
+    post_logout_redirect_uri: str,
+    id_token_hint: str | None,
+) -> str:
+    """The URL that ends the person's realm session (OIDC RP-Initiated Logout).
+
+    ``client_id`` always rides along: Keycloak needs it to check
+    ``post_logout_redirect_uri`` against the client's registered list when
+    there is no hint, and accepts it alongside one. ``id_token_hint`` is what
+    lets Keycloak skip its "Do you want to log out?" screen.
+    """
+
+    params = {"client_id": client_id, "post_logout_redirect_uri": post_logout_redirect_uri}
+    if id_token_hint:
+        params["id_token_hint"] = id_token_hint
+    return f"{logout_endpoint}?{urlencode(params)}"
 
 
 def generate_state() -> str:
@@ -272,6 +383,9 @@ def verify_id_token(
       JWT that happens to carry our audience from minting a session.
     * ``nonce`` must equal the value this flow generated, binding the token to
       the browser that started the sign-in.
+    * ``sid`` must be a non-empty string: it is the realm session the web
+      session belongs to, and without it no back-channel logout could ever end
+      the session this token would mint (openteams-ai/subscription-manager-pack#79).
     """
 
     try:
@@ -297,8 +411,72 @@ def verify_id_token(
     # Bytes, not str: compare_digest raises TypeError on non-ASCII strings,
     # and this value arrives inside a token — a failed comparison must be a
     # refusal, never an exception.
-    if not isinstance(token_nonce, str) or not secrets.compare_digest(
-        token_nonce.encode(), nonce.encode()
-    ):
+    if not isinstance(token_nonce, str) or not secrets.compare_digest(token_nonce.encode(), nonce.encode()):
         raise OidcFlowError("id_token nonce mismatch")
+    if not isinstance(claims.get("sid"), str) or not claims["sid"]:
+        raise OidcFlowError("id_token carries no sid")
     return claims
+
+
+def verify_logout_token(
+    logout_token: str,
+    *,
+    jwks_url: str,
+    issuer: str,
+    client_id: str,
+    now: float | None = None,
+) -> str:
+    """The ``sid`` a back-channel logout token ends, or raise :class:`OidcFlowError`.
+
+    OpenID Back-Channel Logout 1.0, section 2.6, with the same verifier the ID
+    token goes through (``frames.auth.decode_verified_jwt``: the realm's JWKS,
+    its caching and rotation, ``iss``, ``aud``, and ``exp`` when present):
+
+    * the header's ``alg`` must be one of
+      :data:`~..frames.auth.ACCEPTED_JWT_ALGORITHMS`, the same set the ID token
+      is verified with (one constant, so the two cannot drift), checked first
+      so the refusal names the reason;
+    * ``aud`` **is this client**, as for the ID token: a logout token Keycloak
+      minted for the Billing page's client must not end anything here;
+    * ``iat`` is required, and no older than
+      :data:`LOGOUT_TOKEN_MAX_AGE_SECONDS`;
+    * ``events`` must hold :data:`BACKCHANNEL_LOGOUT_EVENT` as a JSON object;
+    * ``nonce`` must be **absent**: the specification forbids it so an ID token
+      can never be passed off as a logout token;
+    * ``sid`` must be a non-empty string. The specification lets a token name
+      only a ``sub``; the client is configured to always send the session
+      (``backchannel.logout.session.required``), and the Hub's sessions are
+      ended by session, so a token without one ends nothing and is refused.
+
+    The message of the raised error is a fixed reason for a log line; nothing
+    from the token reaches it.
+    """
+
+    try:
+        import jwt
+
+        header = jwt.get_unverified_header(logout_token)
+    except Exception as exc:
+        raise OidcFlowError("logout token is not a JWT") from exc
+    if header.get("alg") not in ACCEPTED_JWT_ALGORITHMS:
+        raise OidcFlowError("logout token is not signed with an accepted algorithm")
+    try:
+        claims = decode_verified_jwt(logout_token, jwks_url=jwks_url, issuer=issuer, audience=client_id)
+    except TokenDecodeError as exc:
+        raise OidcFlowError("logout token failed verification") from exc
+    issued_at = claims.get("iat")
+    if isinstance(issued_at, bool) or not isinstance(issued_at, (int, float)):
+        raise OidcFlowError("logout token carries no iat")
+    if now is None:
+        now = time.time()
+    if issued_at < now - LOGOUT_TOKEN_MAX_AGE_SECONDS:
+        raise OidcFlowError("logout token is too old (iat)")
+    events = claims.get("events")
+    if not isinstance(events, dict) or not isinstance(events.get(BACKCHANNEL_LOGOUT_EVENT), dict):
+        raise OidcFlowError("logout token carries no back-channel logout event")
+    if "nonce" in claims:
+        raise OidcFlowError("logout token carries a nonce")
+    sid = claims.get("sid")
+    if not isinstance(sid, str) or not sid:
+        raise OidcFlowError("logout token names no sid")
+    return sid

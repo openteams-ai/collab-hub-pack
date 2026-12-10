@@ -79,6 +79,10 @@ fails.
 helm install collab-hub helm/collab-hub -n nebari-nexus --set namespace.create=false
 ```
 
+At `runs.controller.location: remote` the release also owns the workers'
+namespace (`runs.controller.workerNamespace`, [below](#running-cogs-in-pods));
+`workerNamespace.create: false` points it at one that exists.
+
 ## Exposure: Ingress or HTTPRoute
 
 `api.ingress.kind` chooses the routing object.
@@ -173,6 +177,9 @@ security:
     - path: /health/db
       match: exact
       access: public
+    - path: /v1/auth/cli
+      match: exact
+      access: public
     - path: /web
       match: prefix
       access: public
@@ -204,6 +211,27 @@ combination, but not restating the list is the better habit.)
   append an override rather than restate the map.
 - `defaultAccess` applies where no rule matches. Keep it `authenticated`: a
   route that ships without its own auth dependency then fails closed.
+- `/v1/auth/cli` is public because the `collab-hub` CLI asks it how to sign in
+  before it holds any credential. It names the bearer issuer, the realm client
+  the CLI signs in with and whether dev auth is on — nothing the realm's own
+  discovery document does not already publish. `GET /v1/me`, which the CLI's
+  `whoami` reads, stays behind the default like every other route.
+- `/v1/runs/**`, the run API, needs no entry either, and is never made public:
+  every run route also carries its own auth dependency, and scopes each run to
+  the organization that launched it, another organization's run being a 404. A
+  request without credentials is a 401 there under the hardened map
+  ([runs.md](cog-execution/runs.md#the-run-controller-and-the-run-api)).
+- `/v1/claims/**`, the keyed claim's routes for workers, is outside the map
+  altogether, like the registry surface: every request is authenticated by
+  the route itself with a worker's run token, which the hub's bearer auth would
+  refuse before the route saw it. A request without one, or whose bearer has
+  not the shape of a run token, is a 401 before anything is read; a key that
+  is no idempotency key is a 422 before anything is read; only then is the
+  run's Track read, and only that run's. No map entry can open the routes
+  ([the seam](cog-execution/op-cog-seam.md#the-keyed-claim)). Workers reach
+  them inside the cluster by the API's Service; the chart's default ingress
+  routes `/` to the API, so they are reachable from outside as well, and an
+  installation whose ingress lists its paths need not include `/v1/claims`.
 - The API routes under `/v1` need no entry: the default covers them, and each
   also carries its own auth dependency, so a `public` entry does not make
   frames or tasks anonymous. The one exception is the Cog catalog: a `public`
@@ -249,7 +277,7 @@ hole. Unhardened installs never see these entries at all: the chart passes
 false.
 
 `/admin` was listed ahead of its routes for merge ordering: the operator page
-(nebari-dev/collab-hub-pack#91) added `/admin` routes without a values change,
+(openteams-ai/collab-hub-pack#91) added `/admin` routes without a values change,
 so with the entry on neither side a hardened install would have refused to
 start between the two merges. `/admin` now serves the admin panel (`/admin/`,
 `/admin/assets/*` and the JSON API under `/admin/api/*`) on an install that
@@ -278,7 +306,7 @@ On a gateway install nothing changes: `/metrics` stays unauthenticated and
 in-cluster scrapes keep working. Under enforcement it answers 401 unless the
 scraper carries a credential `get_auth_context` accepts. There is no
 scrape-token mode yet — that is
-[nebari-dev/collab-hub-pack#97](https://github.com/nebari-dev/collab-hub-pack/issues/97).
+[openteams-ai/collab-hub-pack#97](https://github.com/openteams-ai/collab-hub-pack/issues/97).
 
 To let an in-cluster Prometheus scrape a hardened deployment, open the one
 path and keep it off the internet:
@@ -350,7 +378,10 @@ server:
   records in its logs and audit trail.
 - **`rootPath`** is for serving the app under a URL prefix. The protection map
   is matched against paths with the prefix stripped, so rules stay written
-  against the app's own paths.
+  against the app's own paths. Write it with a leading slash and without a
+  trailing one (`/hub`, not `hub` or `/hub/`, and never `/`): the chart and the
+  app both refuse the others, because the router would not strip them and
+  every rule would go unmatched or every route 404.
 
 These were previously reachable only by smuggling `extraEnv` entries.
 `api.deployment.extraEnv` still renders last and therefore still wins, so an
@@ -398,6 +429,170 @@ refuses them two ways:
 
 Gateway-only installs are unaffected in both cases — that is where the dev and
 smoke-test workflows that need these switches actually run.
+
+## Running Cogs in pods
+
+The run API (`/v1/runs`) is always served, on the hub's database. Something
+must also run what it launches: a run controller. `runs.controller.enabled`
+runs one, and `runs.controller.location` says where each Cog's worker runs.
+`remote` is how a hub is deployed; the default is `local`, the shape a hub
+that enabled the controller before `location` existed already has, so an
+upgrade changes nothing until the values say `remote`:
+
+```yaml
+runs:
+  controller:
+    enabled: true
+    location: remote
+    models: |
+      [models.default]
+      provider = "anthropic"
+      model = "claude-opus-5-5"
+      auth_ref = "env:ANTHROPIC_API_KEY"
+
+      [cogs]
+      hermes = "default"
+    extraEnv:
+      - name: ANTHROPIC_API_KEY
+        valueFrom:
+          secretKeyRef: {name: claude, key: api-key}
+```
+
+- **The controller is a Deployment of its own**, one replica of the API's
+  image running `collab-hub-run-controller`, with a ServiceAccount and a
+  Role over exactly the kinds it makes (Deployments, Services,
+  NetworkPolicies, and a Secret per worker, which it creates, owned by the
+  worker's Deployment so garbage collection removes it, and never reads,
+  lists or sweeps) and the verbs it uses. The API pod holds no workload
+  permissions, and may have as many replicas as its frame store allows. The
+  controller's id (`id`) is the same across rollouts; the new pod's
+  controller waits (`waitSeconds`) for the old one to let it go, and a run
+  picked up by an id that never returns is ended by a live controller.
+- **Workers run in a namespace of their own** (`workerNamespace`), where the
+  controller's Role and RoleBinding are; its ServiceAccount stays in the
+  release namespace, bound across. The identity that makes workers therefore
+  holds nothing in the release namespace: it can start a pod under no
+  ServiceAccount there and mount no Secret there, the database URL and the
+  Keycloak client secret among them (#253). The namespace is
+  `workerNamespace.name`, `<release namespace>-workers` when empty, and never
+  the release namespace (the chart refuses that). The chart makes it unless
+  `workerNamespace.create: false` says it exists, with `workerNamespace.labels`
+  on it, `pod-security.kubernetes.io/enforce: restricted` by default: a worker
+  pod is what `restricted` admits, and the controller's identity, which may
+  create any Deployment there, is then refused a privileged pod, a `hostPath`
+  mount or `hostNetwork`, with which it could reach the node and the Secrets
+  of every hub pod on it. With `create: false`, put that label on the
+  namespace yourself; the chart labels nothing it did not make. The controller
+  reaches each worker's Service by its namespace-qualified DNS name, and each
+  worker's NetworkPolicy admits the controller's pods from the release
+  namespace, by the `kubernetes.io/metadata.name` label Kubernetes sets on
+  it. Upgrading a `remote` hub whose Role was in the release namespace moves
+  the Role and RoleBinding; runs in flight are interrupted, as any rollout of
+  the controller interrupts them, and a worker the previous controller left
+  in the release namespace is outside the new controller's sweep, so remove
+  it by hand: `kubectl -n <release namespace> delete deploy,svc,netpol -l
+  app.kubernetes.io/managed-by=collab-hub-executor`.
+- **Each worker is a pod of its own**: the same image, running the Cog
+  package's `serve` task in the environment pixi builds on the pod's own
+  volumes the first time, so each pod builds it (`workerStartSeconds` bounds
+  that; materialization from a published artifact with a cache is #105). It
+  carries no ServiceAccount token, and a NetworkPolicy per worker admits only
+  the controller's pods to its `/invoke`, enforced by a policy-enforcing CNI.
+  The run token and the model key its Cog is bound to reach the pod through
+  a Secret of the worker's own (`envFrom`), never the pod template, and only
+  the token's hash is on the Track. The pod runs restricted (`runAsNonRoot`,
+  no privilege escalation, capabilities dropped, the runtime's seccomp
+  profile), with `worker.resources` and size limits on its two volumes
+  (`worker.cacheSizeLimit`, the environment pixi builds, several GiB for
+  Hermes; `worker.tmpSizeLimit`, its HOME). Workers need egress to
+  conda-forge and PyPI to build their environment, and to the model
+  endpoints the binding names; egress is otherwise open (#11), the database
+  service included.
+- **Its Track** is the hub's database (`frames.postgres`); the chart refuses
+  the controller without it. `models` and `extraEnv` are as below.
+
+## Running Cogs beside the API
+
+For a development hub, `runs.controller.location: local` runs the controller
+in the API's pod instead, as a second container of the same image, and it
+runs each Cog launched through the API as a process of that pod, the `local`
+agent location ([runs.md](cog-execution/runs.md#agent-locations)). What
+follows is that shape.
+
+At either location the chart tells the controller where the API is
+(`COLLAB_CONTROLLER_HUB_URL`: the API in the same pod, or its Service inside
+the cluster), and the controller hands it to each worker as `COLLAB_HUB_URL`,
+where the worker reserves and commits its step's keyed claim with its run token
+([runs.md](cog-execution/runs.md#the-keyed-claim)). A worker pod reaches the
+API's Service like any client; the claim routes authenticate it by the run
+token, outside the protection map.
+
+```yaml
+runs:
+  controller:
+    enabled: true
+    location: local
+    models: |
+      [models.default]
+      provider = "anthropic"
+      model = "claude-opus-5-5"
+      auth_ref = "env:ANTHROPIC_API_KEY"
+
+      [cogs]
+      hermes = "default"
+    extraEnv:
+      - name: ANTHROPIC_API_KEY
+        valueFrom:
+          secretKeyRef: {name: claude, key: api-key}
+```
+
+- **What it runs.** The Cog packages the image ships under
+  `/opt/collab-hub/cogs`: `hello`, the smallest Cog that holds a session, and
+  `hermes`, the Hermes harness Cog. The API is told the same directory, so
+  `collab-hub cog list --launchable` names them. With `environment: pixi`, the
+  default, a Cog runs in the environment its lock pins, which pixi builds the
+  first time the Cog is launched: it downloads the packages, so the pod needs
+  egress to conda-forge and PyPI, and Hermes's first launch takes a few
+  minutes, within `workerStartSeconds` (900 by default), how long a worker
+  may take to start. Environments and each run's output are kept on an `emptyDir`
+  (`cacheSizeLimit`), and what Cogs write under `/tmp` on another
+  (`tmpSizeLimit`), so a new pod builds them again. Past either limit the
+  kubelet evicts the whole pod, the API with it, and with one API pod that
+  is an outage until the pod is rescheduled.
+- **Its Track** is the hub's database (`frames.postgres`), the one the API
+  records runs in; the chart refuses the controller without it.
+- **One API pod.** Each pod would run a controller under the same id, so the
+  chart refuses the controller with `replicaCount` above 1 or autoscaling on.
+  In a rollout, the new pod's controller waits (`waitSeconds`) until the old
+  pod's has stopped, then takes its id, and records the runs the old one left
+  unfinished `interrupted`. It waits the same way for a database that does
+  not answer yet and for the Track's tables, logging why; a misconfigured
+  Track, a URL of another scheme, stops it at once. It has a liveness probe
+  and no readiness probe, so waiting never holds the API out of service.
+- **Models and keys.** `models` is the hub's models block, in TOML
+  ([runs.md](cog-execution/runs.md#configuration-health-and-models)), rendered
+  into a ConfigMap; the controller reads it once, at start, so a changed block
+  rolls the pod (a checksum of it is on the pod template). A key is named by
+  `auth_ref = "env:NAME"` and arrives in `extraEnv` from a Secret. A worker
+  inherits only the key of the model its Cog is bound to, but every key is in
+  the controller's own environment, which any worker can read (below): keep
+  to the keys the shipped Cogs need.
+- **Not isolated.** A Cog's worker is a process of the API's pod, run as the
+  same user, and shares that pod with the API and the controller:
+  - **Their environment.** A worker inherits none of it, but it can read it
+    through `/proc`: the database URL, and every model key in `extraEnv`.
+  - **The pod's credentials.** The controller's container has the API's
+    ServiceAccount token mounted; the chart grants it no RBAC. With IRSA on
+    EKS (`api.serviceAccount.annotations`), the pod's AWS web identity, which
+    the S3 frame store uses, would be projected into every container, so the
+    chart marks the controller's container `eks.amazonaws.com/skip-containers`
+    and it gets none. Other identity webhooks need the same exclusion.
+  - **Its network and filesystem**, as any process of the pod.
+
+  Run only Cogs you trust this way, the ones the image ships, on a
+  development hub. The `remote` location, a pod per worker under a
+  least-privilege controller, is a later phase of
+  [`COG_EXECUTION.md`](../COG_EXECUTION.md).
 
 ## Configuring the admin panel
 
@@ -486,7 +681,13 @@ a chart test:
   panel's model access adds a third: a confidential service-account client
   that lists and changes model-group membership
   (`frames.model_access.keycloak.*`, see
-  [Configuring the admin panel](#configuring-the-admin-panel)).
+  [Configuring the admin panel](#configuring-the-admin-panel)). The
+  [`collab-hub` CLI](../cli/README.md) adds no client: it signs in with
+  `apollo-desktop` and the desktop's flow — authorization code with PKCE and a
+  `http://127.0.0.1` loopback redirect — so the client must keep allowing
+  `http://127.0.0.1:*/*` as a redirect URI. `GET /v1/auth/cli` names it to the
+  CLI; `frames.auth.cliClientId` overrides it for a realm whose desktop client
+  has another id.
 
 Any path marked `authenticated` needs a verifiable token: set
 `frames.auth.idToken.jwksUrl` (browsers) and `frames.auth.bearer.jwksUrl`

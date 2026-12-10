@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 from .connector_text import sanitize_connector_text
 
@@ -50,6 +51,16 @@ UNTRUSTED_CONNECTOR_CONTENT_NOTICE = (
 )
 
 
+def _omit_when_default(default: Any) -> Any:
+    """Leave a field out of the response while it still holds its default.
+
+    Drops empty scaffolding (``is_im: false``, ``next_cursor: ""``, ...) from Slack
+    payloads (#137, #139). The trust fields on UntrustedConnectorResponse are never
+    marked with this, so they're always sent.
+    """
+    return Field(default=default, exclude_if=lambda value: value == default)
+
+
 class UntrustedConnectorResponse(BaseModel):
     """A model-visible trust boundary shared by every data-bearing connector response."""
 
@@ -64,6 +75,35 @@ class ConnectorSummary(BaseModel):
     state: Literal["connected", "not_connected", "reconnect_required", "unavailable"]
     scopes: list[str] = Field(default_factory=list)
     detail: str | None = None
+
+
+class ConnectorLink(BaseModel):
+    """How a user connects a connector.
+
+    ``identity_provider`` is the only kind today: the client asks the hub's
+    identity service to link the provider named by ``alias`` to the signed-in
+    account. A client must skip the connect action for a ``type`` it does not
+    know rather than guess.
+    """
+
+    type: Literal["identity_provider"] = "identity_provider"
+    alias: str
+    prompt: str | None = None
+
+
+class ConnectorListing(ConnectorSummary):
+    """One entry of ``GET /v1/connectors``: a connector this hub offers.
+
+    The caller's connection state, plus what a client needs to show the
+    connector and connect it without a list of its own.
+    """
+
+    short_name: str
+    description: str
+    provider: str
+    link: ConnectorLink | None = None
+    connect_hint: str | None = None
+    account: str = ""
 
 
 class GoogleDriveStatus(ConnectorSummary):
@@ -175,10 +215,30 @@ class GmailMessageMetadata(BaseModel):
     thread_id: str = ""
     subject: str = ""
     sender: str = ""
+    # To then Cc. Search hits carry only the first few addresses; the message
+    # read carries all of them.
     recipients: list[str] = Field(default_factory=list)
+    # Addresses cut from ``recipients`` by the search cap (#140). Like every
+    # field left at its default, it is only serialized when set, so complete
+    # lists -- most mail -- pay nothing for it.
+    recipients_omitted: int = 0
     sent_at: datetime | None = None
     snippet: str = ""
     label_ids: list[str] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def _drop_default_fields(self, handler):
+        # A message field left at its default ("", [], None, 0) says nothing its
+        # absence does not, and messages repeat once per search hit (#140, #137).
+        # Scoped to this model on purpose: a route-wide exclude_defaults would
+        # also drop the response envelope's content_trust and security_notice,
+        # and next_page_token, whose "" is how callers learn a search is done.
+        data = handler(self)
+        if isinstance(data, dict):
+            for name, field in type(self).model_fields.items():
+                if not field.is_required() and getattr(self, name) == field.get_default(call_default_factory=True):
+                    data.pop(name, None)
+        return data
 
 
 class GmailSearchResponse(UntrustedConnectorResponse):
@@ -341,31 +401,63 @@ class SlackStatus(ConnectorSummary):
 class SlackChannel(BaseModel):
     id: str
     name: str
-    is_private: bool = False
-    is_im: bool = False
-    is_mpim: bool = False
-    user_id: str = ""
-    topic: str = ""
-    num_members: int | None = None
+    is_private: bool = _omit_when_default(False)
+    is_im: bool = _omit_when_default(False)
+    is_mpim: bool = _omit_when_default(False)
+    user_id: str = _omit_when_default("")
+    topic: str = _omit_when_default("")
+    num_members: int | None = _omit_when_default(None)
 
 
 class SlackChannelsResponse(UntrustedConnectorResponse):
     channels: list[SlackChannel]
-    next_cursor: str = ""
+    next_cursor: str = _omit_when_default("")
 
 
 class SlackDmsResponse(UntrustedConnectorResponse):
     dms: list[SlackChannel]
-    next_cursor: str = ""
+    next_cursor: str = _omit_when_default("")
 
 
+# No channel_id here: the read response already has it once at the top.
 class SlackMessage(BaseModel):
-    channel_id: str
     ts: str
-    user_id: str = ""
-    text: str = ""
-    thread_ts: str = ""
-    reply_count: int = 0
+    user_id: str = _omit_when_default("")
+    text: str = _omit_when_default("")
+    thread_ts: str = _omit_when_default("")
+    reply_count: int = _omit_when_default(0)
+
+
+# A Slack message timestamp ("1790000000.000100"), and a time-window bound. A
+# bound can be shorter than a message ts: a since_date before 2001-09-09 has a
+# 9-digit epoch, and dates before 1970 are clamped to "0.000000".
+_SLACK_TS_PATTERN = r"\d{10,}\.\d{3,}"
+_SLACK_BOUND_PATTERN = r"\d+\.\d+"
+# The cursors the Slack reads hand out themselves: "ts:<ts>[:<oldest>]" after a
+# max_chars stop, and "slack:<oldest>:<Slack cursor>" for a time-windowed channel
+# read. A thread read only ever hands out "ts:<ts>".
+_SLACK_BUDGET_CURSOR = re.compile(rf"ts:{_SLACK_TS_PATTERN}(:{_SLACK_BOUND_PATTERN})?")
+_SLACK_WINDOWED_CURSOR = re.compile(rf"slack:{_SLACK_BOUND_PATTERN}:.+")
+_SLACK_THREAD_BUDGET_CURSOR = re.compile(rf"ts:{_SLACK_TS_PATTERN}")
+_INVALID_CURSOR = "cursor must be a next_cursor value returned by an earlier read"
+
+
+def _check_slack_read_cursor(cursor: str) -> str:
+    """Reject a malformed ``ts:``/``slack:`` cursor with a 422; Slack's own cursors pass."""
+    if cursor.startswith("ts:") and not _SLACK_BUDGET_CURSOR.fullmatch(cursor):
+        raise ValueError(_INVALID_CURSOR)
+    if cursor.startswith("slack:") and not _SLACK_WINDOWED_CURSOR.fullmatch(cursor):
+        raise ValueError(_INVALID_CURSOR)
+    return cursor
+
+
+def _check_slack_thread_cursor(cursor: str) -> str:
+    """Like ``_check_slack_read_cursor``, but threads never use windowed cursors."""
+    if cursor.startswith("ts:") and not _SLACK_THREAD_BUDGET_CURSOR.fullmatch(cursor):
+        raise ValueError(_INVALID_CURSOR)
+    if cursor.startswith("slack:"):
+        raise ValueError(_INVALID_CURSOR)
+    return cursor
 
 
 # Search hits intentionally omit Slack permalinks, and every Slack ``text`` field
@@ -375,13 +467,19 @@ class SlackMessage(BaseModel):
 # The model needs channel_id + ts, not a URL, to follow up with a read.
 class SlackSearchHit(BaseModel):
     channel_id: str
-    channel_name: str = ""
-    is_im: bool = False
-    is_mpim: bool = False
+    channel_name: str = _omit_when_default("")
+    is_im: bool = _omit_when_default(False)
+    is_mpim: bool = _omit_when_default(False)
     ts: str
-    user_id: str = ""
-    author_name: str = ""
-    text: str = ""
+    user_id: str = _omit_when_default("")
+    author_name: str = _omit_when_default("")
+    text: str = _omit_when_default("")
+    # True when the text was shortened. Read the message by its ts to get the full
+    # text: a thread reply through the thread read (any ts in the thread works),
+    # anything else through the channel read with oldest = latest = ts.
+    truncated: bool = _omit_when_default(False)
+    # Set when the hit is in a thread, so the model knows to use the thread read.
+    thread_ts: str = _omit_when_default("")
 
 
 class SlackSearchRequest(BaseModel):
@@ -395,7 +493,7 @@ class SlackSearchRequest(BaseModel):
 
 class SlackSearchResponse(UntrustedConnectorResponse):
     hits: list[SlackSearchHit]
-    next_page: int | None = None
+    next_page: int | None = _omit_when_default(None)
 
 
 class SlackReadRequest(BaseModel):
@@ -411,6 +509,10 @@ class SlackReadRequest(BaseModel):
     until_date: date | None = None
     # Pass ``next_cursor`` from a prior page to continue a long history.
     cursor: str = Field(default="", max_length=256)
+    # Stop adding messages once their text would go over this many characters.
+    max_chars: int = Field(default=12_000, ge=1, le=50_000)
+
+    _check_cursor = field_validator("cursor")(lambda cls, value: _check_slack_read_cursor(value))
 
     @model_validator(mode="after")
     def _derive_oldest_latest(self) -> SlackReadRequest:
@@ -434,7 +536,9 @@ class SlackReadRequest(BaseModel):
                     tzinfo=timezone.utc,
                 )
             if start is not None:
-                self.oldest = f"{start.timestamp():.6f}"
+                # Clamp to the epoch: Slack has nothing older, and a negative
+                # value would not be a valid bound.
+                self.oldest = f"{max(start.timestamp(), 0.0):.6f}"
 
         if not self.latest and self.until_date is not None:
             end = datetime(
@@ -447,7 +551,7 @@ class SlackReadRequest(BaseModel):
                 999999,
                 tzinfo=timezone.utc,
             )
-            self.latest = f"{end.timestamp():.6f}"
+            self.latest = f"{max(end.timestamp(), 0.0):.6f}"
 
         return self
 
@@ -455,24 +559,28 @@ class SlackReadRequest(BaseModel):
 class SlackReadResponse(UntrustedConnectorResponse):
     channel_id: str
     messages: list[SlackMessage]
-    has_more: bool = False
+    has_more: bool = _omit_when_default(False)
     # Feed back into ``cursor`` to fetch the next page while ``has_more`` is true.
-    next_cursor: str = ""
+    next_cursor: str = _omit_when_default("")
 
 
 class SlackThreadReadRequest(BaseModel):
     limit: int = Field(default=50, ge=1, le=200)
     # Pass ``next_cursor`` from a prior page to continue a long thread.
     cursor: str = Field(default="", max_length=256)
+    # Stop adding messages once their text would go over this many characters.
+    max_chars: int = Field(default=12_000, ge=1, le=50_000)
+
+    _check_cursor = field_validator("cursor")(lambda cls, value: _check_slack_thread_cursor(value))
 
 
 class SlackThreadReadResponse(UntrustedConnectorResponse):
     channel_id: str
     message_ts: str
     messages: list[SlackMessage]
-    has_more: bool = False
+    has_more: bool = _omit_when_default(False)
     # Feed back into ``cursor`` to fetch the next page while ``has_more`` is true.
-    next_cursor: str = ""
+    next_cursor: str = _omit_when_default("")
 
 
 class GitHubStatus(ConnectorSummary):
@@ -627,10 +735,8 @@ class GitHubProjectCounts(BaseModel):
     # default that matches the live board a human sees).
     total: int = 0
     archived_policy: str = "excluded"
-    # Per Status-column counts; no_status is the blank column. When authoritative,
-    # columns are in board-column order and by_status + no_status reconcile to
-    # total. On the sampled fallback the buckets cover only counted_items, in
-    # first-seen order (zero-count columns omitted).
+    # Per Status-column counts; no_status is the blank column. Columns are in
+    # board-column order and by_status + no_status reconcile to total.
     by_status: list[GitHubStatusCount] = Field(default_factory=list)
     no_status: int = 0
     # Two independent partitions of total — do NOT cross-add. by_type keys:
@@ -639,11 +745,6 @@ class GitHubProjectCounts(BaseModel):
     # not sum to total (drafts/redacted have no state).
     by_type: dict[str, int] = Field(default_factory=dict)
     by_state: dict[str, int] = Field(default_factory=dict)
-    # True when produced by server-side count queries, OR when the whole board
-    # was enumerated (counted_items == total) so the buckets are exact. False
-    # marks a truncated sample: breakdowns cover only counted_items.
-    authoritative: bool = False
-    counted_items: int = 0
 
 
 class GitHubProjectsListRequest(BaseModel):
@@ -655,26 +756,68 @@ class GitHubProjectsListResponse(UntrustedConnectorResponse):
 
 
 class GitHubProjectReadRequest(BaseModel):
-    # The read auto-paginates server-side up to this cap (GitHub caps a GraphQL
-    # page at 100; the client walks multiple pages). Default returns a whole
-    # board up to the 500 ceiling in one call; boards larger than the cap report
-    # truncated=True so the caller never mistakes a subset for the whole board.
+    # Default returns one GraphQL page. `counts` carries exact board-wide totals
+    # and per-column breakdowns regardless of how many items come back, so most
+    # board questions don't need the full listing. Callers that do can raise
+    # max_items up to the 500 ceiling; truncated=True marks a partial listing.
+    # `query` is an optional ProjectV2 item filter (GitHub's board filter DSL,
+    # e.g. 'status:"In Progress"' or 'assignee:octocat') that narrows the items
+    # returned; `counts` and `total_count` stay board-wide either way and the
+    # response echoes the filter as `query` with its `matched_count`.
+    # `after` continues a listing from a previous response's `next_cursor`, so
+    # items 51-100 cost one more page rather than a re-download of the first 50
+    # under a larger max_items. The cursor is bound to the (owner, number,
+    # query) that issued it; reusing it with any of those changed is a 422.
+    # `include_counts` controls the board-wide `counts`, which cost two extra
+    # GraphQL requests. Counts are included on every page by default, even
+    # when `after` is supplied. Set false to avoid the count requests when
+    # the caller already holds board-wide counts from an earlier page.
     owner: str = Field(min_length=1, max_length=100)
-    max_items: int = Field(default=500, ge=1, le=500)
+    max_items: int = Field(default=50, ge=1, le=500)
+    query: str = Field(default="", max_length=256)
+    after: str | None = Field(default=None, max_length=512)
+    include_counts: bool = True
 
 
 class GitHubProjectReadResponse(UntrustedConnectorResponse):
     project: GitHubProject
     items: list[GitHubProjectItem]
-    # total_count is the board's full item count; truncated is set when it
-    # exceeds the items returned here, so a caller never mistakes a partial
-    # board for the whole thing.
+    # query echoes the applied item filter ("" when none) so a reader can tell
+    # which items/matched_count refer to. total_count is ALWAYS the board's full
+    # size (same scalar as project.items_count and counts.total); matched_count
+    # is how many items the query selects (== total_count with no query).
+    # truncated is set when more matching items remain after the ones returned
+    # here (equivalently: next_cursor is non-null), so a partial listing is
+    # never mistaken for the whole -- on a continued (`after`) read it refers
+    # to the rest of the listing, not to the pages already fetched. A filter
+    # that matches nothing shows as matched_count=0 against a non-zero
+    # total_count, distinguishable from an empty board.
+    query: str = ""
     total_count: int = 0
+    matched_count: int = 0
     truncated: bool = False
-    # Aggregate breakdowns (per status column, by type, open/closed). Accurate
-    # regardless of the item truncation above: computed by server-side count
-    # queries when available, otherwise sampled and flagged non-authoritative.
+    # Opaque cursor after the last item returned; null once the listing is
+    # exhausted. Feed it back as `after` (same owner, number and query) to page
+    # without re-reading.
+    next_cursor: str | None = None
+    # Board-wide aggregate breakdowns (per status column, by type, open/closed),
+    # independent of max_items and query, from exact server-side count queries.
+    # Null when explicitly skipped with include_counts=false or when the count
+    # queries failed. total_count / matched_count / truncated remain exact.
+    # (A filter that matched nothing shows as
+    # matched_count=0 against a non-zero total_count, not as an empty board;
+    # the real Status column names are in counts.by_status.)
     counts: GitHubProjectCounts | None = None
+    # Set only when `query` matched nothing on a non-empty board (matched_count
+    # 0 against a non-zero total_count); null on every other read, so the shape
+    # above is unchanged on the happy path. GitHub answers a mistyped or
+    # emoji-mismatched filter (status:"In Progress" on a board whose column is
+    # 'In progress 🏗') with zero items and no error, and in evals a reader then
+    # took counts.by_status for the filter's result; the tool description alone
+    # did not stop that (apollo-desktop#1013). The note says the filter matched
+    # 0 and, when the filter has a `status:` term, lists the board's real Status
+    # column names to retry with.
+    note: str | None = None
 
 
 class GitHubRepo(BaseModel):
@@ -793,6 +936,117 @@ class NotionDatabaseQueryRequest(BaseModel):
 class NotionDatabaseQueryResponse(UntrustedConnectorResponse):
     rows: list[NotionSearchHit]  # each row is a page in the database
     next_page_token: str = ""
+
+
+SHAREPOINT_CONNECTOR_ID = "sharepoint"
+# Delegated, read-only Microsoft Graph permissions requested through the
+# Keycloak ``microsoft`` identity provider (plus the OIDC sign-in scopes). All
+# three are look-only; read-only is also enforced by the fact that only read
+# methods exist in sharepoint_client and by tests. See docs/sharepoint-connector.md.
+SHAREPOINT_READONLY_SCOPES = ["User.Read", "Sites.Read.All", "Files.Read.All"]
+
+
+class SharePointStatus(ConnectorSummary):
+    id: str = SHAREPOINT_CONNECTOR_ID
+    name: str = "SharePoint"
+    # Signed-in Microsoft account (user principal name), surfaced so the UI can
+    # show *which* account is linked. Empty until the capability probe resolves it.
+    account: str = ""
+
+
+class SharePointSearchRequest(BaseModel):
+    # Empty = every file the user can see, newest first, within the window below.
+    # Graph search needs a non-empty query string, so an empty query is sent as
+    # ``*`` -- but only when a date window narrows it (see the validator).
+    query: str = Field(default="", max_length=512)
+    limit: int = Field(default=10, ge=1, le=25)
+    # Friendly date filtering on the file's last-modified time. Resolved in the
+    # caller's zone to whole days and sent to Graph as a KQL ``LastModifiedTime``
+    # clause; the Hub re-checks every hit against the same window.
+    days_back: int = Field(default=0, ge=0, le=3650)
+    since_date: date | None = None
+    until_date: date | None = None
+    time_zone: str = Field(default="UTC", max_length=128)  # IANA zone from the desktop
+    # ``relevance`` is Graph's default ranking; ``modified`` is newest first, the
+    # natural order for a daily digest ("what changed yesterday").
+    sort: Literal["relevance", "modified"] = "relevance"
+    # Opaque continuation from a prior response's ``next_page_token``. A relevance
+    # token wraps Graph's ``from`` offset; a modified token wraps an offset into
+    # the Hub-sorted result set and also binds ``time_zone``. Either carries a
+    # fingerprint of (query, window, sort, limit); reusing it after changing any
+    # of those is a stale cursor and rejected with 422.
+    page_token: str = Field(default="", max_length=256)
+
+    @model_validator(mode="after")
+    def _resolve_window(self) -> SharePointSearchRequest:
+        self.time_zone = _validate_notion_time_zone(self.time_zone)
+        if self.since_date is not None and self.until_date is not None and self.until_date < self.since_date:
+            raise ValueError("until_date must be on or after since_date")
+        if not (self.query.strip() or self.days_back or self.since_date is not None or self.until_date is not None):
+            raise ValueError("Provide a SharePoint query, days_back, since_date, or until_date.")
+        return self
+
+
+class SharePointReadRequest(BaseModel):
+    # drive_id/item_id are path parameters (validated as Graph ids in the
+    # router), not body fields -- mirrors DriveReadRequest/NotionPageReadRequest.
+    max_chars: int = Field(default=12_000, ge=1, le=50_000)
+
+
+# Every Graph driveItem carries ``webUrl`` plus ``@odata.*`` links. All are
+# deliberately dropped from the public models: the Apollo tool-output contract
+# forbids link-shaped text (see connectors/connector_text.py). ``drive_id`` +
+# ``id`` are what a follow-up read needs, not a URL. ``site_name`` is derived
+# server-side from the item's SharePoint site path before the URL is discarded.
+# Every text field is link-sanitized in sharepoint_client.
+class SharePointItemMetadata(BaseModel):
+    id: str
+    drive_id: str = ""
+    # File names are dotted identifiers ("report.docx"), so they are sanitized
+    # with the code-aware variant (scheme/www/markdown/email masked, bare domains
+    # kept) -- the strict masking would turn every file name into "[link]".
+    name: str = ""
+    # Lower-case extension taken from the raw name before masking; this, not the
+    # masked name, decides how the read route handles the file.
+    extension: str = ""
+    site_name: str = ""  # sanitized; "OneDrive" for a personal drive
+    mime_type: str = ""
+    size: int = 0
+    last_modified: datetime | None = None
+    last_modified_by: str = ""  # sanitized display name
+    is_folder: bool = False
+
+
+class SharePointSearchHit(SharePointItemMetadata):
+    # Graph's search snippet with its highlight/ellipsis markup removed, then
+    # sanitized. Empty when Graph returned none.
+    summary: str = ""
+
+
+class SharePointSearchResponse(UntrustedConnectorResponse):
+    hits: list[SharePointSearchHit]
+    next_page_token: str = ""
+    # Matching items, so a digest can say "12 files changed" without paging them
+    # all. Relevance order: Graph's estimate, before the Hub's OneDrive/window
+    # filtering. Modified order: the exact count after that filtering and
+    # de-duplication, or Graph's estimate when ``incomplete_results`` is set.
+    total: int = 0
+    # Modified order only: Graph reported more matches than the one bounded
+    # response the Hub sorts (500), so ``hits`` are the newest of the matches
+    # received and may miss newer files. Narrowing the query or date window gives
+    # a complete newest-first list.
+    incomplete_results: bool = False
+
+
+class SharePointReadResponse(UntrustedConnectorResponse):
+    item: SharePointItemMetadata
+    text: str = ""
+    truncated: bool = False
+    # Set when the file cannot be returned as text (a folder, an image/archive,
+    # a file over the download cap, or a conversion/extraction failure). The
+    # metadata is still returned so the model can say what the file is.
+    unsupported: bool = False
+    unsupported_reason: str = ""
 
 
 def coerce_github_param_value(value: str | int | bool) -> str:

@@ -27,6 +27,7 @@ one, and only matters once you reach level 3.
 | Docker with Compose v2 | levels 2–4 (**not** level 1) | `docker compose version` |
 | [kind](https://kind.sigs.k8s.io/), `helm`, `kubectl` | level 4 only | `kind version` |
 | [kubeconform](https://github.com/yannh/kubeconform) | `make lint` only | `kubeconform -v` |
+| [pixi](https://pixi.sh) | `make controller` (unless `ENVIRONMENT=host`) and `make op LOCATION=local` only | `pixi --version` |
 
 You do **not** need a local Python: `uv` provisions the interpreter pinned in
 `api/.python-version` (3.14, the one the image runs) on first run. The API
@@ -100,16 +101,18 @@ Docker only ever supplies the things around it.
 |---|:--:|:--:|:--:|:--:|:--:|
 | `make api` | – | – | – | – | – |
 | `make api-watch` | – | – | – | – | – |
-| `make api-pg` | ✅ | ✅ | – | – | – |
-| `make api-oidc` | ✅ | ✅ | ✅ | – | – |
-| `make api-fakes` | ✅ | ✅ | ✅ | ✅ | – |
+| `make api-pg` | ✅ | – | – | – | – |
+| `make api-oidc` | ✅ | – | ✅ | – | – |
+| `make api-fakes` | ✅ | – | ✅ | ✅ | – |
 | `make api-full` | ✅ | ✅ | ✅ | – | – |
-| `make api-membership` | ✅ | ✅ | ✅ | – | – |
+| `make api-membership` | ✅ | – | ✅ | – | – |
 | `make api-desktop` | ✅ | ✅ | ✅ | – | ✅ |
 | `make api-desktop-fakes` | ✅ | ✅ | ✅ | ✅ | ✅ |
 
-(The S3 store tags along with Postgres because both come from `make services`;
-only `make api-full` actually stores frames in it.)
+Only `make api-full` stores frames in S3, so only it starts the S3 store
+(`make services`); the others start Postgres alone (`make postgres`), and keep
+frames on the local filesystem. The desktop targets start both, through the
+front door.
 
 Containers left running from a previous level are **not** wired in by a lower
 one: `make api-pg` then Ctrl-C then `make api` leaves Postgres up but running
@@ -398,7 +401,7 @@ true` — on a routed host they are an authentication bypass. See
 ## Level 2 — with Postgres
 
 ```sh
-make api-pg      # starts Postgres + the S3 store, then the API
+make api-pg      # starts Postgres, then the API
 ```
 
 Starts the two containers first (skipping any already up), waits for them to be
@@ -428,7 +431,7 @@ curl -s localhost:8000/v1/frame-groups
 ## Level 3 — with Keycloak
 
 ```sh
-make api-oidc    # starts Postgres, the S3 store and Keycloak, then the API
+make api-oidc    # starts Postgres and Keycloak, then the API
 ```
 
 Three containers, started for you and waited on before the API launches. The
@@ -471,11 +474,42 @@ rows you seed by subject match nobody.
 make sub        # the OIDC subject for the same user
 ```
 
+### Signing in from the CLI
+
+The `collab-hub` CLI signs in the way the Collab desktop does: the realm's
+`apollo-desktop` client, the authorization code flow with PKCE, and a redirect
+back to a listener on `127.0.0.1`. `make cli` installs it into `cli/.venv`.
+
+```sh
+make cli
+../cli/.venv/bin/collab-hub --hub http://127.0.0.1:8000 login
+```
+
+`login` opens the realm's sign-in page in your browser. **Sign in as `dev`,
+password `dev`** — or `owner` / `owner`, the realm's second user (see
+[What is in the realm](#2-what-is-in-the-realm)). The page then sends the
+browser back to the CLI's listener, which says you can close the tab, and the
+CLI prints who the hub signed you in as. Leave `login` running until then: the
+listener lives only as long as the command, so a sign-in finished after it
+stopped lands on a closed port.
+
+```sh
+../cli/.venv/bin/collab-hub whoami           # dev, its organization, and when the token expires
+../cli/.venv/bin/collab-hub cog list         # the Cogs in the catalog
+../cli/.venv/bin/collab-hub logout           # ends the realm session, revokes the token, deletes it here
+```
+
+With no browser on this machine, take a token from `make token` instead:
+`make -s token | ../cli/.venv/bin/collab-hub --hub http://127.0.0.1:8000 login --with-token`.
+At level 1 there is no realm: `login` says the hub runs dev auth, and `whoami`
+says the session is unauthenticated. [`cli/README.md`](../cli/README.md) has
+the rest.
+
 Other level-3 targets:
 
 | Target | Adds |
 |---|---|
-| `make api-fakes` | Connector routes wired to the fake Google, Slack and GitHub providers |
+| `make api-fakes` | Connector routes wired to the fake Google, Slack, GitHub and Microsoft Graph (SharePoint) providers |
 | `make api-full` | S3 frame storage, the web surface, and Keycloak-brokered connectors |
 | `make api-membership` | Multi-tenant mode: organization resolved from `collab_org_members` |
 | `make api-desktop` | Every origin on one port, so the [Collab client can sign in](#connecting-the-collab-desktop-client) |
@@ -484,6 +518,13 @@ Other level-3 targets:
 ---
 
 ## Level 4 — the chart on kind
+
+With a database (`frames.postgres`), the chart runs the run controller as a
+Deployment of its own and each Cog's worker as a pod: `runs.controller.enabled`
+with `location: remote`, the default ([standalone-deployment.md](../docs/standalone-deployment.md#running-cogs-in-pods)).
+`values/kind.yaml` keeps frames on the local filesystem and no database, so it
+runs no controller; the kind E2E (`scripts/cog-execution-e2e/run.sh`)
+materializes worker pods through the same location on a cluster of its own.
 
 Levels 1–3 run the API as a process. Level 4 runs the **published artifact**:
 the image built from `api/Dockerfile`, installed through `helm/collab-hub`. Use
@@ -611,6 +652,16 @@ leaving you guessing at a login screen.
 
 `apollo-desktop` carries an **audience mapper** so its access tokens contain
 `"aud": ["apollo-desktop", …]`, which is what `FRAMES_BEARER_AUDIENCE` checks.
+The `collab-hub` CLI signs in with the same client and the same flow as the
+desktop, so it needs no client of its own.
+
+| User | Password | Email | Used for |
+|---|---|---|---|
+| `dev` | `dev` | `dev@example.com` | Every sign-in in this guide: the desktop, `collab-hub login`, `make token` (`KC_USER`/`KC_PASS` default to it) |
+| `owner` | `owner` | `owner@example.com` | A second person, for sharing and membership: `make token KC_USER=owner KC_PASS=owner` |
+
+These are development credentials, imported with the realm and good only on
+this local Keycloak.
 
 Both clients keep the realm-default client scopes, **including `basic`**. That
 scope carries the `sub` mapper in Keycloak 25+; a client whose default scopes
@@ -805,9 +856,9 @@ post() { curl -s -X POST -H "Authorization: Bearer $TOKEN" \
            -H 'Content-Type: application/json' -d "$2" "$B/$1"; }
 
 post search            '{"query":"orbits"}'
-post items/42/read     '{"repo":"nebari-dev/collab-hub-pack"}'   # an issue
-post items/43/read     '{"repo":"nebari-dev/collab-hub-pack"}'   # a pull request
-post files/read        '{"repo":"nebari-dev/collab-hub-pack","path":"README.md"}'
+post items/42/read     '{"repo":"openteams-ai/collab-hub-pack"}'   # an issue
+post items/43/read     '{"repo":"openteams-ai/collab-hub-pack"}'   # a pull request
+post files/read        '{"repo":"openteams-ai/collab-hub-pack","path":"README.md"}'
 post projects/list     '{"owner":"nebari-dev"}'
 post projects/7/read   '{"owner":"nebari-dev"}'
 ```
@@ -1048,9 +1099,9 @@ Frames and the user directory work immediately. Three things do not:
 
 ## Running Cogs and Ops
 
-Nothing here runs a Cog through the hub yet: the API does not import the
-execution package (#35), and there is no run controller or run API to call.
-This section is where they arrive, one target at a time, under the rule
+A Cog runs through the hub at level 1: `make api` serves the run API
+(`/v1/runs`, over the SQLite Track in `.local/`), `make controller` advances
+the runs it accepts, and the `collab-hub` CLI launches them. This section is where the rest arrives, one target at a time, under the rule
 [ADR-0002](../docs/adr/0002-lifecycle-runner-durability-and-placement.md) D9
 sets for every Cog execution change. In the same PR, what a change adds is:
 
@@ -1085,6 +1136,212 @@ TEST_POSTGRES_URL=postgresql://collab:collab@127.0.0.1:5432/execution_test \
 `cog-e2e` — not level 4's `collab-hub-dev` — builds and loads the test image,
 runs the Op, and deletes the cluster afterwards unless `KEEP=1` is set.
 
+### A Cog launched from the CLI — `make api`, `make controller`
+
+Level 1, no container. Two processes over one SQLite Track,
+`.local/track.sqlite`:
+
+```sh
+make api          # terminal 1: the API, with /v1/runs on
+make controller   # terminal 2: starts each submitted run's worker as a local process (needs pixi)
+cd ../cli && uv run collab-hub --hub http://localhost:8000 cog launch hello --input '{"name": "Ada"}' --watch
+```
+
+The API records the submission and nothing else; the controller reads it from
+the Track, runs the Cog package's `serve` task in its own pixi environment, and
+records what happened; the CLI reads the run back through the API. `run list`,
+`run show` and `run terminate` are the other commands.
+`make api-oidc` serves the run API too, with real sign-in through Keycloak, on
+the hub's own Postgres, so its controller is `make controller
+TRACK=postgresql://collab:collab@127.0.0.1:5432/collab`. [`examples/cog-local`](../examples/cog-local/README.md)
+walks a Cog through its whole life on them — sign in, launch, list, talk to it
+from Toad over ACP, stop it — and `make -C ../examples/cog-local demo` runs it
+end to end and checks it.
+
+The controller sets no limit on how long an interaction takes, since a Cog
+holding a session stays in one for as long as someone talks to it. A worker
+that hangs is stopped by terminating its run.
+
+Cog packages are found in `COGS`, a `:`-separated list that defaults to
+`dev/cogs` (the fake Cogs), `cogs` at the root (`hermes`, the Hermes harness
+Cog) and `examples/cog-local/cogs` (`hello`); both targets read it, so set it
+on both to add a directory of your own.
+
+**The Hermes Cog's model.** `make controller` first writes the hub's models
+block, `.local/models.toml` (`make models`), from `COLLAB_MODEL_PROVIDER`
+(`openai-compatible`, or `anthropic` for Claude), `COLLAB_MODEL_BASE_URL`,
+`COLLAB_MODEL_NAME` and `COLLAB_MODEL_API_KEY`, and binds the Hermes Cog to it;
+the block names the variable the key is in, never the key. The controller hands
+that model to the Hermes Cog's workers, and no other's
+([runs.md](../docs/cog-execution/runs.md#configuration-health-and-models)). By default it is `make fake-model`, an OpenAI-compatible
+endpoint on port 8090 that answers `The fake model heard: ...` with no account
+and no network ([`fake-model/fake_model.py`](fake-model/fake_model.py)). Set
+the three in your environment to use a real one. Hermes's environment is about
+400 MB, installed by pixi on its first launch, or ahead of time with
+`make -C ../examples/cog-local env`. A worker's
+output is under `.local/runs/`.
+
+**What persists.** The Track file, until `make clean`. The controller keeps
+nothing else: stop it mid-run, `kill -9` included, and its next start records
+that run `interrupted`.
+
+### Running Hermes — `make op OP=hermes LOCATION=local`, `make fake-model`
+
+Level 1, no container, no hub: the Hermes harness Cog's `ask`, as one Op step,
+against the fake model. Hermes's environment (about 400 MB) is installed by
+pixi on the first run, or ahead of time with `make -C ../examples/cog-local env`:
+
+```sh
+make fake-model                          # terminal 1: an OpenAI-compatible model that answers without one
+make op OP=hermes LOCATION=local         # terminal 2: Hermes answers, through the fake model; the Track prints
+```
+
+`ops/hermes.yaml` declares `gate: {escalate: never}`, since deciding a Gate
+from a client arrives later in the plan. With `LOCATION=local`, `make op`
+delivers the `COLLAB_MODEL_*` variables in its environment to every worker,
+so the same run reaches a real endpoint, or Claude with
+`COLLAB_MODEL_PROVIDER=anthropic`, the way `make controller` does.
+
+The Cog's worker runs on the [worker SDK](../worker/README.md), and so does
+anything that drives an ACP agent or calls a model: its adapters are tested
+against two stand-ins here that need nothing installed,
+[`fake-agent/fake_acp_agent.py`](fake-agent/fake_acp_agent.py), an ACP agent
+on stdio that echoes and misbehaves on request, and the fake model. `cd
+../worker && uv run --group test pytest` runs that suite.
+
+### The run API and run pickup — `make api`, `make controller`, `make submit`
+
+Level 1, no container; level 2 for Postgres. `make submit OP=<name>` launches an
+Op from `ops/` through the run API (`POST /v1/runs` on `make api`), as any
+client does, then follows it until it ends or waits at a Gate, prints its
+events, and says which controller picked it up. `make controller` picks it up,
+and `make run-events RUN=` streams a run's events as they land
+(`GET /v1/runs/{id}/events`, server-sent events) until it ends:
+
+```sh
+make api                                            # terminal 1: the run API, over .local/track.sqlite
+make controller ENVIRONMENT=host HEALTH_PORT=8770   # terminal 2; ENVIRONMENT=host needs no pixi
+make submit OP=echo                                 # terminal 3: "picked up by: dev", COMPLETED
+make run-events RUN=run-...                         # every event of the run, then `end`
+curl -s localhost:8770/readyz                       # {"controller": "dev", "live": true, "ready": true, ...}
+```
+
+At level 2, `make api-pg` serves the run API on the hub's own Postgres, as a
+deployed hub does: its Track's tables come from the hub's migrations. Run the
+controller on the same database, `make controller TRACK=postgresql://collab:collab@127.0.0.1:5432/collab`.
+
+A run waiting at a Gate is decided through the API: `make run-decide RUN=run-...
+STEP=draft OUTCOME=approve` (or `reject`, or `send_back` with `FINDING=`), which
+reads the escalation the run waits on and answers it; `make run-retry RUN=`
+asks for an ended run to run again. The `collab-hub` CLI does the same from
+anywhere: `run submit --file ops/needs-review.yaml --watch`, then `run decide`,
+`run payload` and `run retry` ([`cli/README.md`](../cli/README.md)). Dev auth
+resolves no roles, so the run's submitter decides its Gates here; at level 3
+the approver roles come from `make seed-org`.
+
+| Variable | Default | What |
+|---|---|---|
+| `TRACK` | `.local/track.sqlite` | the controller's Track: the SQLite file `make api` uses, or `postgresql://...`, the database `make api-pg` uses (its migrations create the Track's tables) |
+| `CONTROLLER_ID` | `dev` | the controller's name, held while it runs, recorded on each run it picks up |
+| `ENVIRONMENT` | `pixi` | `host` runs a package's `serve` task directly, without its pixi environment |
+| `HEALTH_PORT` | none | serves `/healthz` and `/readyz` |
+| `HUB_URL` | `http://127.0.0.1:8000` | where each worker reaches the hub, `make api`: handed to it as `COLLAB_HUB_URL`, where it reserves and commits its step's keyed claim with its run token |
+
+Several controllers share one Track, each under its own `CONTROLLER_ID`, and
+each run is picked up by one of them:
+
+```sh
+make controller ENVIRONMENT=host CONTROLLER_ID=one &
+make controller ENVIRONMENT=host CONTROLLER_ID=two &
+for n in 1 2 3 4; do make submit OP=echo & done; wait   # "picked up by: one" or "two", once each
+```
+
+A controller owns the runs it picked up: it alone advances them, and delivers
+their cancels, turns and Gate decisions. Kill one mid-run (`make submit OP=slow`,
+then `kill -9` it), and its run stays `RUNNING` — another controller leaves it
+alone — until that controller starts again under the same id, which records it
+`interrupted` and reaps any of its workers left alive. A second controller under
+an id already running refuses to start. `spender` declares a budget, which is the
+runner's, so it runs with `make op` only.
+
+**The keyed claim.** Each worker `make controller` starts is told where
+`make api` is (`HUB_URL`), and reserves its step's idempotency key there
+(`POST /v1/claims/reserve`, with the run token the controller minted) before
+it acts, then commits its envelope; its stderr under `.local/runs/` says
+`claim <key>: reserved`, then `committed`
+([the contract](../docs/cog-execution/op-cog-seam.md#the-keyed-claim)). The
+claims sit in `.local/track.sqlite` beside the Track. Retry the run whose
+controller you killed (`make run-retry RUN=`): its worker had reserved its key
+and was reaped before committing, so the retry's worker finds the key
+`outcome_unknown`, acts on nothing, and the run ends `FAILED` with
+`outcome-unknown`; a second `make run-retry` is refused, naming the step, since
+only a person settles what the lost worker did. Settling it is
+`collab-hub run reconcile RUN STEP`, a platform operator's act: at level 2,
+`make seed-org` grants the dev user that role; at level 1 nobody holds one,
+and `intents.reconcile_outcome(track, run_id, step=..., actor=...,
+claims=SqliteClaimStore(path))` from Python records the same. `make op`, which
+runs no API, gives its workers no hub, and they claim nothing.
+
+### Fake Ops — `make op`
+
+Level 1, no container. `make op OP=<name>` runs the Op in `ops/<name>.yaml` on
+the lifecycle runner with the `none` durability backend, and prints its Track
+and its status. Each step names a fake Cog under `cogs/`: a Cog package, with a
+`pixi.toml` that declares a `serve` task and a `serve.py` that holds the Cog's
+`handle` function. Without a location, `handle` answers in the same process:
+
+| Op | Fake Cog | Ends |
+|---|---|---|
+| `echo` (the default) | `echo` answers with its input | `COMPLETED`, two steps |
+| `needs-review` | `needs-review` answers with an `error` problem, so the step's default Gate escalates | `WAITING_AT_GATE` |
+| `fails` | `fails` answers `ok: false` | `FAILED`, with the code on `step_failed` |
+| `spender` | `spender` reports 100 tokens per step, under a 150-token budget | `BUDGET_EXCEEDED` after the second step |
+| `slow` | `slow` takes 30 seconds | stop it with Ctrl-C: the next `make op` reports it `interrupted` |
+
+```sh
+make op OP=needs-review
+make op OP=slow        # Ctrl-C during the step
+make op                # "interrupted slow-…: a previous `make op` stopped before it ended"
+```
+
+**As real worker processes — `LOCATION=local`.** With `make op OP=<name>
+LOCATION=local`, each step's worker is a process: the local executor runs the
+package's `serve` task in the package's own pixi environment, on a loopback
+port it chose, waits for `/healthz`, calls `/invoke` with the worker's run
+token, and kills the worker's process group when the step ends. This is the
+`local` agent location ([runs.md](../docs/cog-execution/runs.md#agent-locations));
+it needs [pixi](https://pixi.sh), and nothing else here does. The first run of
+a Cog installs its environment (a Python, a few seconds); later runs reuse it.
+
+```sh
+make op OP=echo LOCATION=local    # worker_started … location=local pid=…, then worker_stopped
+make op OP=slow LOCATION=local &  # then kill -9 the `op.py` process: no worker is left behind
+```
+
+The Track gains `worker_started` and `worker_stopped` around each interaction.
+A worker's stdout and stderr are under `.local/runs/`, in the directory its
+`worker_started` names as `logs` (`<run>-<digest>/<step>_<attempt>-<digest>/`).
+Stopping the host any way at all, `kill -9` included, leaves no worker: the
+launcher that holds each worker kills it when its pipe to the host closes.
+
+**What persists.** The Track is a SQLite file, `.local/track.sqlite`, kept
+across runs until `make clean`. Every `make op` starts the way a controller
+does, as the controller `make-op`: a run a previous one left running or waiting
+at a Gate is recorded `interrupted`, since `none` keeps nothing across a restart
+([runs.md](../docs/cog-execution/runs.md)), and the runs of any other
+controller on the Track are left alone. That includes a `needs-review` run
+still waiting at its Gate: nothing here decides it yet (the run API, #103, does).
+
+**One `make op` at a time.** Each is the controller `make-op`, which holds its
+name while it runs, so a second one refuses to start while the first runs. Run
+`make op` with no `make controller` on the same Track: a controller passing over
+it could pick up the run `make op` just recorded; `make submit` is the way to
+hand a controller an Op. `BACKEND=dbos` and
+`BACKEND=temporal` are refused until those backends are built, and so is
+`LOCATION=remote` until Phase 22 puts the cluster executor behind the switch.
+The fake Cogs' pixi environments, `cogs/<name>/.pixi/`, are git-ignored and
+survive `make clean`; delete them to install afresh.
+
 ### The Cog catalog read API
 
 The read API (`/v1/cogs`, [docs/cog-registry.md](../docs/cog-registry.md#read-api))
@@ -1113,6 +1370,7 @@ list against Postgres.
 | Symptom | Cause | Fix |
 |---|---|---|
 | Every route answers 401 on level 1 | Only `DEV_AUTH_USER` is set | All three switches are required — use `make api` |
+| `make op OP=hermes LOCATION=local` fails `model-unavailable`, naming `COLLAB_MODEL_BASE_URL` | No model reached the worker: `make op` was run outside `dev/`, or the variables were cleared | Run it from `dev/` (the Makefile exports the fake model's defaults), with `make fake-model` up, or set `COLLAB_MODEL_*` to a real endpoint |
 | 401 with a token that looks fine | Issuer mismatch, or the token has no `sub` claim | Check `iss` matches `FRAMES_BEARER_ISSUER` exactly; check the client kept the `basic` client scope |
 | `403 no_organization` | Membership mode with no row for that subject | `make seed-org SUB=$(make -s sub)` |
 | `503` from history / groups / invitations | No Postgres — `make api` starts none | Use `make api-pg` or above |
@@ -1120,6 +1378,18 @@ list against Postgres.
 | `/web/signin` returns 404 | The web surface is not mounted without a Keycloak client id | Use `make api-full` |
 | `/health/db` says 200 but nothing persists | It answers 200 either way; the body says `not_configured` | Read the body, and use level 2 or above |
 | Connector says `unavailable`, names a missing role | The broker `read-token` role was never granted | `make broker-role` |
+| `make op LOCATION=local` says to install pixi | The `local` location runs each Cog in its own pixi environment | Install [pixi](https://pixi.sh), or drop `LOCATION` to run the fake Cogs in process |
+| `make op LOCATION=local` fails a step with `WorkerStartFailed` | The worker exited or never answered `/healthz`; the reason on the Track ends with its last lines of stderr | Read `stderr.log` in the directory the run's `worker_started` names as `logs`, under `.local/runs/` |
+| `collab-hub cog launch` answers 503 `runs_unavailable` | The API has no Track: no database and no `runs.track_path` | `make api`, which sets the SQLite one, or `make api-pg`, which uses Postgres |
+| `collab-hub cog launch` is refused, naming no Cog it can launch | The API was given no Cog package directories (`runs.packages`) | `make api` and `make api-pg` give it `COGS`; another target needs `COLLAB_HUB_API__RUNS__PACKAGES` |
+| A launched run stays `SUBMITTED` | No controller is watching the Track | `make controller` in another terminal |
+| `make controller` says a controller named `dev` is running | One controller per id on a Track | Stop the other one, or give this one its own `CONTROLLER_ID` |
+| A run stays `RUNNING` after its controller was killed | Its controller owns it, and records it `interrupted` only when it starts again | Start that controller again, under the same `CONTROLLER_ID` |
+| A step fails `hub-unavailable` | The worker could not reach the hub to reserve its key: `make controller` was given a `HUB_URL` nothing answers on | Start `make api` (or point `HUB_URL` at the API that serves this Track), then `make run-retry` |
+| A retried run ends `FAILED` with `outcome-unknown`, and `make run-retry` refuses it | Its worker reserved its key and was lost before committing: whether the step's side effect happened is for a person to settle | `collab-hub run reconcile RUN STEP --note "..."` as a platform operator (level 2, `make seed-org`), or `intents.reconcile_outcome` from Python at level 1, then retry; see [runs.md](../docs/cog-execution/runs.md#the-keyed-claim) |
+| `make controller TRACK=postgresql://...` says this Postgres has no Track | The Track's tables come from the hub's migrations | Run `make api-pg` once against that database |
+| `make submit OP=spender` refuses | A budget is the runner's, not the Op's | `make op OP=spender` |
+| `make op` says another `make op` is running | A previous one is still running on the same Track, possibly in another terminal | Let it finish or stop it; one host per Track until run pickup (#121) |
 | Connector says `reconnect_required` | Stored token cannot make that provider call | Add the scope to the IdP, then **unlink and relink** the user |
 | Connector status needs "a Hub bearer token" | Called with dev auth | Connectors need level 3 — use `make api-fakes` or `make api-oidc` |
 | Keycloak healthy but the realm is missing | Import only runs on first start | `make realm-import`, then `make broker-role` |
@@ -1166,10 +1436,22 @@ that gap.
 
 | Level | Where | What it asserts |
 |---|---|---|
-| 1 | Linux **and macOS** | `hosts-check` both ways, then a frame written and read back with no token, and the empty Cog catalog (`/v1/cogs`, `/v1/cogs/catalog.v1.json`) |
-| 2 | Linux | `/health/db` reports a real database, `/v1/frame-groups` answers 200 instead of 503, and a `/v1/cogs` list with every filter answers 200 from Postgres |
+| 1 | Linux **and macOS** | `hosts-check` both ways, then a frame written and read back with no token, and the empty Cog catalog (`/v1/cogs`, `/v1/cogs/catalog.v1.json`); every fake Op of `make op` ends as it should, and a run whose host is killed mid-step is reported `interrupted` by the next; `make submit` hands the fake Ops to `make controller`, another process, which picks each up and ends it as it should, each step's worker reserving and committing its keyed claim on `make api` with its run token, and a controller killed with `SIGKILL` mid-run records the run `interrupted` when it starts again, after which its retry ends `outcome-unknown` and a second retry is refused; with `LOCATION=local`, `echo` runs as real worker processes in its pixi environment, and a host killed with `SIGKILL` mid-step leaves no worker |
+| 2 | Linux | `/health/db` reports a real database, `/v1/frame-groups` answers 200 instead of 503, and a `/v1/cogs` list with every filter answers 200 from Postgres; two controllers on one Postgres Track complete eight runs submitted at once, and none is picked up twice |
 | 3 | Linux | 401 without a bearer, 200 with one, and the token carries a `sub` |
 | 4 | Linux | Rendered only — the chart, the dev-auth switches, the `IMAGE` override and the port overrides |
+
+The examples have a workflow of their own,
+[`.github/workflows/examples.yaml`](../.github/workflows/examples.yaml), run on
+pull requests that touch what they use: `examples/cog-local`'s `make demo`
+starts Postgres and Keycloak, signs in with the CLI, launches the Hermes Cog
+against the fake model, talks to it over ACP and with `run say`, and
+terminates it with no worker left. It is apart from this one because Hermes's
+environment is about 400 MB; it is also where Hermes itself, on the worker
+SDK, is run in CI. The SDK's own suite, both adapters against the fake agent
+and the fake model and the seam over HTTP, runs in
+[`.github/workflows/test-worker.yaml`](../.github/workflows/test-worker.yaml)
+on Python 3.11 and 3.14, with no container and nothing installed.
 
 **Coverage relaxes as the levels get more expensive**, which is how the levels
 are meant to be used in the first place.
@@ -1220,6 +1502,11 @@ works as a set:
 | `IMAGE` | `collab-hub-api:dev` | Image `make kind-image` builds and loads, and `make kind-up` deploys |
 | `FORWARD_PORT` | `18080` | Local port for `make kind-forward` |
 | `DESKTOP_PORT` | `9080` | Single-port front door for the Collab client — also its listener and published port |
+| `OP` | `echo` | The Op `make op` runs: a file under `ops/`, without `.yaml` |
+| `BACKEND` | `none` | The durability backend `make op` runs on; only `none` is built |
+| `COGS` | `dev/cogs:cogs:examples/cog-local/cogs` | The directories `make api` and `make controller` find Cog packages in, `:`-separated |
+| `HUB_URL` | `http://127.0.0.1:8000` | The hub `make controller` tells its workers to claim against: `make api` |
+| `LOCATION` | *(empty)* | Where `make op` runs each step's worker: empty for in process, `local` for a real process per worker (needs pixi) |
 
 ## Files in this directory
 
@@ -1232,4 +1519,5 @@ works as a set:
 | `sql/bootstrap.sql` | Org + owner membership + operator grant, in one transaction |
 | `proxy/Caddyfile` | Host-routing front door for the desktop client |
 | `values/kind.yaml` | Helm values for the kind install |
-| `.local/` | Frame bodies and scratch state (git-ignored, `make clean` removes it) |
+| `op.py`, `ops/`, `cogs/` | `make op`: the script, the fake Ops, and the fake Cog packages they name (`cogs/fake_worker.py` serves the seam for each, and is the reference worker for the keyed claim; it reads the envelope's status table from `worker/src`) |
+| `.local/` | Frame bodies, the `make op` Track, the output of local workers (`runs/`), and scratch state (git-ignored, `make clean` removes it) |

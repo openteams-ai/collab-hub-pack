@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import html
 import logging
+from urllib.parse import quote
 
 from fastapi.responses import HTMLResponse
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -49,8 +50,7 @@ SECURITY_HEADERS = {
 intermediary treats the whole surface alike."""
 
 CONTENT_SECURITY_POLICY = (
-    "default-src 'none'; style-src 'self'; img-src 'self'; "
-    "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 )
 """No script source at all: the surface serves none, so none may run.
 
@@ -105,6 +105,24 @@ exfiltrate to another origin is refused by the browser.
 ADMIN_PANEL_HEADERS = {**SECURITY_HEADERS, "Content-Security-Policy": ADMIN_PANEL_CONTENT_SECURITY_POLICY}
 
 
+HOME_PAGE_CONTENT_SECURITY_POLICY = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; "
+    "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+)
+"""The home and account pages' policy: :data:`CONTENT_SECURITY_POLICY` plus
+this origin's fonts and this origin's scripts.
+
+The scripts are the theme switch and menus (``/web/theme.js``) and, on the
+home page, the demo Collab window (``/web/home.js``): a model picker and a
+mock chat that never leaves the page. ``'self'`` only: no inline script, no
+``eval``, no other origin, and no ``connect-src``, so they cannot call
+anything. The pages carry no secret worth reading; their one form is the
+sign-out POST.
+"""
+
+HOME_PAGE_HEADERS = {**SECURITY_HEADERS, "Content-Security-Policy": HOME_PAGE_CONTENT_SECURITY_POLICY}
+
+
 def headers_for_path(path: str) -> dict[str, str]:
     """The response headers this surface serves for *path*.
 
@@ -126,6 +144,10 @@ def headers_for_path(path: str) -> dict[str, str]:
         # ``/admin``: the policy below forbids form submission outright, which
         # the operator invitation page could not live under.
         return ADMIN_PANEL_HEADERS
+    from .surface import ACCOUNT_PATH, HOME_PATH
+
+    if path in (HOME_PATH, ACCOUNT_PATH):
+        return HOME_PAGE_HEADERS
     return _script_page_headers().get(path, PAGE_HEADERS)
 
 
@@ -140,6 +162,7 @@ def _script_page_headers() -> dict[str, dict[str, str]]:
     from .acceptance import ACCEPT_PAGE_PATH, ACCEPTANCE_PAGE_HEADERS
 
     return {ACCEPT_PAGE_PATH: ACCEPTANCE_PAGE_HEADERS}
+
 
 STYLESHEET = """\
 :root { color-scheme: light dark; }
@@ -208,9 +231,8 @@ class WebSecurityHeadersMiddleware(BaseHTTPMiddleware):
     """Apply the surface's security headers to **every** response it owns.
 
     Per-response headers were not enough, and the gap was not theoretical: a
-    redirect, an asset, a 405 from an unsupported method, and — because the
-    MCP app is mounted at ``/`` and matches whatever the routers did not
-    (issue #86) — any unmatched ``/web/*`` path all produced responses that
+    redirect, an asset, a 405 from an unsupported method, and any unmatched
+    ``/web/*`` path (the router's own 404) all produced responses that
     the route handlers never touched, and so answered without
     ``Referrer-Policy``, without ``no-store``, and without a CSP.
 
@@ -273,6 +295,8 @@ def render_page(
     root_path: str = "",
     identity_label: str | None = None,
     csrf_token: str | None = None,
+    account_url: str | None = None,
+    refresh_url: str | None = None,
 ) -> str:
     """Render one page of the surface into a complete document.
 
@@ -285,13 +309,33 @@ def render_page(
     the signed-in footer with the sign-out form; the CSRF token rides a
     hidden field of that form, which is the pattern every future POST form on
     this surface follows.
+
+    ``account_url`` is the deployment's external account page
+    (``web.account_page_url``, issue #275), linked as "Billing". It is
+    rendered only in that signed-in footer and only when set; routes read it
+    from configuration through :func:`~.surface.account_page_url`, never from
+    the request. The account dashboard's sidebar (``home._dashboard``) links
+    to the same page under the same rule: signed in, and the value set.
+
+    ``refresh_url`` sends the browser on at once with a meta refresh. It is
+    for the sign-out page only (:func:`signing_out_page`), which must leave
+    for the realm without a redirect; see there for why.
     """
 
+    refresh = ""
+    if refresh_url:
+        refresh = f'<meta http-equiv="refresh" content="0;url={html.escape(refresh_url)}">\n'
     footer = ""
     if identity_label is not None and csrf_token is not None:
+        account = ""
+        if account_url:
+            # Same-tab navigation, like every other link here; the page-level
+            # no-referrer meta already keeps this origin out of the Referer.
+            account = f'<a href="{html.escape(account_url)}">Billing</a> · '
         footer = (
             '<div class="identity">Signed in as '
             f"<strong>{html.escape(identity_label)}</strong> · "
+            f"{account}"
             f'<form method="post" action="{html.escape(root_path)}/web/signout">'
             f'<input type="hidden" name="csrf_token" value="{html.escape(csrf_token)}">'
             '<button type="submit" class="link">Sign out</button>'
@@ -304,7 +348,7 @@ def render_page(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex, nofollow">
-<title>{html.escape(title)}</title>
+{refresh}<title>{html.escape(title)}</title>
 <link rel="stylesheet" href="{html.escape(root_path)}{STYLE_PATH}">
 </head>
 <body>
@@ -378,10 +422,7 @@ def body_refused_page(*, root_path: str = "", status_code: int) -> str:
         )
     else:
         heading = "That request was too large"
-        detail = (
-            "The form you sent is larger than this page will read, so nothing"
-            " was changed."
-        )
+        detail = "The form you sent is larger than this page will read, so nothing was changed."
     return render_page(
         title=heading,
         body=(
@@ -422,13 +463,43 @@ def authorization_unavailable_page(*, root_path: str = "") -> str:
     )
 
 
-def signed_out_page(*, root_path: str = "") -> str:
+def signing_out_page(*, logout_url: str, root_path: str = "") -> str:
+    """The answer to ``POST /web/signout``: on to the realm's logout (#335).
+
+    A page with a meta refresh rather than a 303, on purpose. Every page that
+    carries the sign-out form has ``form-action 'self'``, and browsers apply
+    ``form-action`` to each hop of a form submission's redirect chain, so a
+    303 to the realm is blocked and the person is left where they were. A
+    meta refresh is a new navigation, outside that chain. The link is for a
+    browser that does not follow the refresh.
+    """
+
+    return render_page(
+        title="Signing you out",
+        body=(
+            "<h1>Signing you out</h1>"
+            "<p>Ending your session with your organization's sign-in service.</p>"
+            f'<p><a href="{html.escape(logout_url)}">Continue</a></p>'
+        ),
+        root_path=root_path,
+        refresh_url=logout_url,
+    )
+
+
+def signed_out_page(*, root_path: str = "", next_path: str | None = None) -> str:
+    """The page after sign-out. *next_path*, already sanitized by the caller,
+    rides on the sign-in link so signing in again returns to where the person
+    left, such as the admin panel."""
+
+    signin = f"{root_path}/web/signin"
+    if next_path:
+        signin += f"?next={quote(next_path, safe='')}"
     return render_page(
         title="Signed out",
         body=(
             "<h1>Signed out</h1>"
             "<p>Your session on this browser has ended.</p>"
-            f'<p><a href="{html.escape(root_path)}/web/signin">Sign in again</a></p>'
+            f'<p><a href="{html.escape(signin)}">Sign in again</a></p>'
         ),
         root_path=root_path,
     )

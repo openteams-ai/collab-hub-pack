@@ -1,0 +1,10 @@
+{
+  "name": "collab-hub-semantic-release",
+  "private": true,
+  "description": "Pins semantic-release and its plugins for .github/workflows/semantic-release.yml; installed with npm ci from package-lock.json.",
+  "dependencies": {
+    "@semantic-release/exec": "7.1.0",
+    "conventional-changelog-conventionalcommits": "10.4.1",
+    "semantic-release": "26.0.1"
+  }
+}

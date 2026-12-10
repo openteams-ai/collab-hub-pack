@@ -26,6 +26,16 @@ VALIDATION_ERROR = "validation_error"
 # --- Store/state conditions --------------------------------------------------
 FRAME_UPDATE_CONFLICT = "frame_update_conflict"
 
+FRAME_DECODE_ERROR = "frame_decode_error"
+"""A stored Frame's bytes could not be decoded into a valid model (HTTP 500).
+
+The object exists but is corrupt or schema-incompatible, so this is emphatically
+**not** ``frame_not_found``: surfacing it as a 404 would tell a client the Frame
+is gone when it is actually present and unreadable. The pre-refactor behaviour
+was an unstructured 500 leaking a raw ``JSONDecodeError``/``ValidationError``;
+this code only gives that 500 a structured envelope.
+"""
+
 DATABASE_UNAVAILABLE = "database_unavailable"
 """A configured Postgres backend is unreachable, or its pool is saturated."""
 
@@ -125,4 +135,13 @@ Distinct from :data:`DATABASE_UNAVAILABLE`: nothing is unreachable, the
 feature is simply not configured. Its guarantees are the row lock, the
 primary key, and the transaction, so there is no in-memory backend to fall
 back to.
+"""
+
+# --- Membership API for add-on services (issue #270) --------------------------
+
+ORGANIZATION_NOT_FOUND = "organization_not_found"
+"""``GET /v1/membership/organizations/{org_id}`` names no organization (404).
+
+An organization whose members were all removed still exists and answers 200
+with an empty roster; this code means the id was never an organization here.
 """

@@ -1,6 +1,6 @@
 [project]
 name = "collab-hub-api"
-version = "0.1.0"
+version = "0.0.0.dev0"
 description = "Collab Hub API"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -11,20 +11,32 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "boto3>=1.35.0",
+    # The run API (/v1/runs) writes intent to the Track and reads runs from it. Its run router is the
+    # one module of the API that imports it, and it never constructs an executor (ADR-0002 D4).
+    "collab-hub-execution",
     "fastapi>=0.136.3",
     "httpx>=0.28.0",
     "l2sl>=0.4.0",
     "mcp>=1.13.0",
     "prometheus-client>=0.23.0",
     "psycopg[binary,pool]>=3.2.0",
+    # Field(exclude_if=...), used to leave default-valued fields out of Slack
+    # payloads, arrived in 2.12; on 2.11 it is silently ignored.
+    "pydantic>=2.12",
     "pydantic-settings>=2.14.1",
-    "pyjwt[crypto]>=2.10.0",
+    "pyjwt[crypto]>=2.15.0",
+    "pypdfium2>=5.14.0",
     "pyyaml>=6.0",
     "uvicorn>=0.48.0",
     "uvloop>=0.22.1; sys_platform != 'win32'",
 ]
 
 [dependency-groups]
+# uv.lock pins the exact version, so CI and a local `uv run --group lint` agree
+# on what ruff reports and a new ruff release cannot fail CI on its own.
+lint = [
+    "ruff>=0.17.3",
+]
 test = [
     "diff-cover>=9.0.0",
     "httpx>=0.28.0",
@@ -33,12 +45,15 @@ test = [
     "pytest-cov>=5.0.0",
 ]
 
+[tool.uv.sources]
+collab-hub-execution = { path = "../execution", editable = true }
+
 [build-system]
-requires = ["uv_build>=0.9.27,<0.10.0"]
+requires = ["uv_build>=0.13.6,<0.14.0"]
 build-backend = "uv_build"
 
 [project.urls]
-Repository = "https://github.com/nebari-dev/collab-hub-pack"
+Repository = "https://github.com/openteams-ai/collab-hub-pack"
 
 [tool.ruff]
 # The floor of requires-python, not the newest version: with a newer target,
@@ -51,7 +66,13 @@ select = [
     "E",
     "F",
     "I001",
+    "W",
 ]
+
+[tool.ruff.lint.per-file-ignores]
+# The home page carries its stylesheet and inline SVG icon paths as data;
+# wrapping path data or one CSS rule across lines makes it harder to read.
+"src/collab_hub_api/web/home.py" = ["E501"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -63,3 +84,8 @@ addopts = "--cov=collab_hub_api --cov-report=term-missing --cov-report=xml"
 
 [tool.coverage.run]
 source = ["collab_hub_api"]
+# Python 3.14 already defaults to sys.monitoring; on 3.13 coverage otherwise
+# uses its far slower settrace tracer, which inflated the timing-sensitive
+# tests in test_postgres_pool.py (#356). sysmon on 3.13 can't measure branches,
+# which this config doesn't enable.
+core = "sysmon"

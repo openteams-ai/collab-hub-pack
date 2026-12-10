@@ -11,6 +11,8 @@ from .frames.account_provisioning import DisabledServiceAccessGranter
 
 if TYPE_CHECKING:
     from .cogs.catalog import CogCatalogStore
+    from .cogs.serving import CogRegistryServing
+    from .config import FeaturesConfig
     from .frames.account_provisioning import ServiceAccessGranter
     from .frames.active_state import ActiveFrameStore
     from .frames.audit_log import AuditLog
@@ -66,6 +68,12 @@ def get_cog_catalog_store(request: Request) -> CogCatalogStore:
     return request.app.state.cog_catalog_store
 
 
+def get_cog_registry_serving(request: Request) -> CogRegistryServing | None:
+    """The Hub's own registry surface, or ``None`` when ``cogs.serve.enabled`` is off (issue #179)."""
+
+    return getattr(request.app.state, "cog_registry_serving", None)
+
+
 def get_task_store(request: Request) -> InMemoryTaskStore | PostgresTaskStore:
     return request.app.state.task_store
 
@@ -101,3 +109,7 @@ def get_granted_service_groups(request: Request) -> Sequence[str]:
     """
 
     return getattr(request.app.state, "granted_service_groups", ())
+
+
+def get_features(request: Request) -> FeaturesConfig:
+    return request.app.state.features

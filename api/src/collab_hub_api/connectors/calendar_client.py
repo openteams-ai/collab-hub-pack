@@ -494,8 +494,8 @@ def _event_metadata(
         else []
     )
     attendee_items = [item for item in attendees_data if isinstance(item, dict)]
-    # Counts and the viewer's own status come from the full list, so a capped
-    # preview never hides them.
+    # Counts and the status of the calendar being read (Google's ``self``) come
+    # from every attendee Google returned, so a capped preview never hides them.
     response_counts = Counter(
         status for status in (_string(item.get("responseStatus")) for item in attendee_items) if status
     )
@@ -566,8 +566,8 @@ def _event_metadata(
 def _search_event(event: CalendarEventMetadata) -> CalendarSearchEvent:
     """Project an event onto the search shape.
 
-    The role flags stay on the event read: the organizer and the viewer's own
-    status are already top-level fields.
+    The role flags stay on the event read: the organizer and the status of the
+    calendar being read (``self_response_status``) are already top-level fields.
     """
     return CalendarSearchEvent(
         **{

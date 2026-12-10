@@ -350,16 +350,28 @@ class CalendarEventMetadata(BaseModel):
         default=False,
         description="True when attendee_details is a preview of the first attendees, not the full list.",
     )
-    attendee_count: int = Field(default=0, description="Total attendees on the event, including any not listed.")
+    attendee_count: int = Field(
+        default=0,
+        description=(
+            "Attendees Google returned for the event, including any not listed in "
+            "attendee_details. Can be lower than the number invited if Google omits attendees."
+        ),
+    )
     attendee_response_counts: dict[str, int] = Field(
         default_factory=dict,
-        description="Attendee totals per response_status across the full list, including any not listed.",
+        description=(
+            "Attendee totals per response_status across every attendee Google returned, "
+            "including any not listed in attendee_details."
+        ),
     )
     self_response_status: str = Field(
         default="",
         description=(
-            "The connected user's own response_status, taken from the full attendee "
-            "list regardless of preview position. Empty when the user is not an attendee."
+            "The response_status of the attendee entry for the calendar this event was read "
+            "from (the attendee Google marks as self), regardless of preview position. On the "
+            "connected user's primary calendar this is their RSVP; on another person's shared "
+            "calendar it is that person's. Usually empty on secondary, group and resource "
+            "calendars, and whenever that calendar is not an attendee."
         ),
     )
     recurring_event_id: str = ""

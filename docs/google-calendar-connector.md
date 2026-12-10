@@ -100,8 +100,13 @@ an event read:
   `display_name`, `email`, and `response_status`. `attendee_details_partial`
   is `true` when the list is cut short.
 - `attendee_count`, `attendee_response_counts`, and `self_response_status`
-  (the connected user's own RSVP) are computed from the full attendee list, so
-  they stay correct past the preview. `organizer` is a top-level field.
+  are computed from every attendee Google returns, so they stay correct past
+  the preview. `organizer` is a top-level field.
+- `self_response_status` is the RSVP of the attendee entry for the calendar the
+  event was read from (the attendee Google marks as `self`): the connected
+  user's own on their primary calendar, and that person's on someone else's
+  shared calendar. It is usually empty on secondary, group, and resource
+  calendars.
 - The event read returns every attendee with the `optional`, `organizer`, and
   `self` flags, plus the legacy `attendees` display-name list. Ask the read
   for who declined, who is optional, or anyone past the preview.

@@ -125,7 +125,7 @@ from collab_hub_api.connectors.slack_client import (
 from collab_hub_api.connectors.slack_tokens import SlackTokenProvider
 from collab_hub_api.connectors.validation import has_control_or_nonprintable
 from collab_hub_api.frames.auth import get_auth_context
-from collab_hub_api.frames.connector_state import apply_disabled
+from collab_hub_api.frames.connector_state import CONNECTOR_KEYS, apply_disabled
 
 router = APIRouter(prefix="/connectors", tags=["connectors"])
 logger = logging.getLogger("frames_server.connectors")
@@ -136,14 +136,15 @@ def switched_off_connectors(request: Request) -> frozenset[str]:
 
     A store that cannot answer disables nothing. Failing closed here would take
     every connector down over a database blip, which is a far worse outcome
-    than briefly honouring a switch late.
+    than briefly honouring a switch late. A stored name that is not a switch
+    (``CONNECTOR_KEYS``) disables nothing either, as in ``apply_disabled``.
     """
 
     store = getattr(request.app.state, "connector_store", None)
     if store is None:
         return frozenset()
     try:
-        return frozenset(store.disabled())
+        return frozenset(name for name in store.disabled() if name in CONNECTOR_KEYS)
     except Exception:
         logger.warning("connector_state_unavailable")
         return frozenset()
@@ -174,8 +175,8 @@ def _route_switch(request: Request) -> str | None:
 
 def get_connectors_config(
     request: Request,
+    _auth=Depends(get_auth_context),  # before the switch lookup: see "Authentication comes first" below
     disabled: frozenset[str] = Depends(switched_off_connectors),
-    _auth=Depends(get_auth_context),
 ) -> ConnectorsConfig:
     """This deployment's connector configuration, minus anything switched off.
 

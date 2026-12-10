@@ -57,9 +57,9 @@ class Store:
 
 
 def get_connectors_config(request):
-    """Resolve the dependency as a request would: switch state first."""
+    """Resolve the dependency as a signed-in request would, switch state included."""
 
-    return _get_connectors_config(request, switched_off_connectors(request))
+    return _get_connectors_config(request, disabled=switched_off_connectors(request))
 
 
 def configured() -> ConnectorsConfig:
@@ -239,6 +239,16 @@ async def test_an_unconfigured_connector_nobody_switched_still_reads_not_connect
 
     assert {code for code, _ in found.values()} == {200}
     assert {body["state"] for _, body in found.values()} == {"not_connected"}
+
+
+async def test_a_stored_off_row_for_a_connector_with_no_switch_turns_nothing_off(hub):
+    """Notion has no switch, so a stray row for it (a manual edit, a rollback) changes nothing it serves."""
+
+    stray = await _get(hub(Store(disabled={"notion"})), "/v1/connectors/notion/status")
+    clean = await _get(hub(Store()), "/v1/connectors/notion/status")
+
+    assert stray.status_code == clean.status_code != 404
+    assert stray.json() == clean.json()
 
 
 async def test_the_connector_list_leaves_out_what_is_switched_off(hub):

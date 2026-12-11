@@ -81,7 +81,7 @@ spec:
     spec:
       containers:
         - name: registry
-          image: registry:2.8.3
+          image: registry:3.1.0
           ports:
             - containerPort: 5000
           readinessProbe:

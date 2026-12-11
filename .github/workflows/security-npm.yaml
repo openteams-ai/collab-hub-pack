@@ -228,7 +228,10 @@ jobs:
           if has not-dev-only; then
             fixes+=$'- **A `dev_only` entry\'s advisory now reaches production:** a vulnerable copy is no longer dev-only, so the entry\'s reason no longer holds; update the dependency so no vulnerable copy ships.\n'
           fi
-          others="$(grep -vE '^FAIL \[(expired|no-longer-reported|not-allowlisted|not-dev-only)\]: ' \
+          if has not-bundled; then
+            fixes+=$'- **A `bundled_in` entry\'s advisory now reaches a copy outside that bundle:** the entry\'s reason does not cover it; update the dependency that brings in that copy so it is not vulnerable.\n'
+          fi
+          others="$(grep -vE '^FAIL \[(expired|no-longer-reported|not-allowlisted|not-dev-only|not-bundled)\]: ' \
             <<< "${reported%$'\n'}" || true)"
           if [[ -n "${others}" || -n "${unexplained}" ]]; then
             fixes+=$'- **Anything else** (a refusal, a failed unit test, or an npm, registry or runner failure): see the run\'s log, and re-run the workflow if it was transient.\n'

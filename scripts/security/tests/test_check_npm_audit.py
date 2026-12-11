@@ -545,6 +545,7 @@ class AllowlistTests(CheckTestCase):
         wrong_keys = "expected the keys"
         bad_date = "expires must be a YYYY-MM-DD date"
         bad_package = "package must be a package name or a non-empty list of different package names"
+        bad_bundler = "bundled_in must be a package name, without surrounding spaces"
         duplicate = "appears twice in one object, so which value counts is not clear"
         cases = {
             # json.loads would keep the last of each, while a reviewer reads the first.
@@ -574,6 +575,11 @@ class AllowlistTests(CheckTestCase):
             "null expiry": ({"allowlist": [entry(expires=None)]}, bad_date),
             "expiry omitted": ({"allowlist": [{"id": ALLOWED, "reason": "x", "tracking": "y"}]}, wrong_keys),
             "dev_only not a boolean": ({"allowlist": [entry(dev_only="yes")]}, "dev_only must be true or false"),
+            "empty bundled_in": ({"allowlist": [entry(bundled_in="")]}, bad_bundler),
+            "padded bundled_in": ({"allowlist": [entry(bundled_in=" npm")]}, bad_bundler),
+            "bundled_in not a name": ({"allowlist": [entry(bundled_in=["npm"])]}, bad_bundler),
+            # Not "any copy": that is what leaving the key out means.
+            "bundled_in null": ({"allowlist": [entry(bundled_in=None)]}, bad_bundler),
             "empty package": ({"allowlist": [entry(package="")]}, bad_package),
             "empty package list": ({"allowlist": [entry(package=[])]}, bad_package),
             "package list with an empty name": ({"allowlist": [entry(package=["picomatch", " "])]}, bad_package),
@@ -799,6 +805,123 @@ class DevOnlyTests(CheckTestCase):
                 code, stderr = self.run_main()
                 self.assertEqual(code, 2)
                 self.assertIn("to tell dev-only copies from production ones", stderr)
+
+
+class BundledInTests(CheckTestCase):
+    """The release tooling's case: picomatch here stands for a package bundled inside npm."""
+
+    BUNDLED = "node_modules/npm/node_modules/picomatch"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.allowlist = {"allowlist": [entry(bundled_in="npm")]}
+        self.report["vulnerabilities"]["picomatch"]["nodes"] = [self.BUNDLED]
+        self.lockfile["packages"]["node_modules/npm"] = {}
+        self.lockfile["packages"][self.BUNDLED] = {"inBundle": True}
+
+    def add_copy(self, node: str, **lock: object) -> None:
+        self.report["vulnerabilities"]["picomatch"]["nodes"].append(node)
+        self.lockfile["packages"][node] = lock
+
+    def assert_not_bundled(self, *copies: str) -> None:
+        code, stderr = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIn(
+            f"FAIL [not-bundled]: {ALLOWED}: allowlisted as bundled in npm, but not bundled in it in the lockfile: "
+            f"{', '.join(copies)}\n",
+            stderr,
+        )
+        # Not also reported as covered.
+        self.assertNotIn("bundled in npm, checked", self.stdout)
+
+    def test_bundled_copy_passes(self) -> None:
+        self.assertEqual(self.run_main("--strict"), (0, ""))
+        self.assertIn(f"allowlisted (bundled in npm, checked) until {EXPIRES}", self.stdout)
+
+    def test_direct_copy_fails(self) -> None:
+        # The reviewer's case: a direct dependency on the same package, beside npm's bundled copy.
+        self.add_copy("node_modules/picomatch")
+        self.assert_not_bundled("node_modules/picomatch")
+
+    def test_copy_nested_deeper_in_the_bundle_passes(self) -> None:
+        self.lockfile["packages"]["node_modules/npm/node_modules/fdir"] = {"inBundle": True}
+        self.add_copy("node_modules/npm/node_modules/fdir/node_modules/picomatch", inBundle=True)
+        self.assertEqual(self.run_main(), (0, ""))
+
+    def test_scoped_packages_pass(self) -> None:
+        self.allowlist = {"allowlist": [entry(bundled_in="@scope/tool")]}
+        self.lockfile["packages"]["node_modules/@scope/tool"] = {}
+        self.report["vulnerabilities"]["picomatch"]["nodes"] = ["node_modules/@scope/tool/node_modules/@x/picomatch"]
+        self.lockfile["packages"]["node_modules/@scope/tool/node_modules/@x/picomatch"] = {"inBundle": True}
+        self.assertEqual(self.run_main(), (0, ""))
+
+    def test_copy_of_npm_installed_elsewhere_passes(self) -> None:
+        self.lockfile["packages"]["node_modules/semantic-release/node_modules/npm"] = {}
+        self.add_copy("node_modules/semantic-release/node_modules/npm/node_modules/picomatch", inBundle=True)
+        self.assertEqual(self.run_main(), (0, ""))
+
+    def test_aliased_copy_of_npm_counts_by_its_real_name(self) -> None:
+        self.lockfile["packages"]["node_modules/npm-alias"] = {"name": "npm"}
+        self.add_copy("node_modules/npm-alias/node_modules/picomatch", inBundle=True)
+        self.assertEqual(self.run_main(), (0, ""))
+
+    def test_copy_bundled_in_another_package_fails(self) -> None:
+        # Including one whose name only starts with the bundler's.
+        for bundler in ("other", "npm-cli"):
+            with self.subTest(bundler):
+                copy_path = f"node_modules/{bundler}/node_modules/picomatch"
+                self.report["vulnerabilities"]["picomatch"]["nodes"] = [self.BUNDLED, copy_path]
+                self.lockfile["packages"][f"node_modules/{bundler}"] = {}
+                self.lockfile["packages"][copy_path] = {"inBundle": True}
+                self.assert_not_bundled(copy_path)
+
+    def test_nested_copy_not_marked_in_bundle_fails(self) -> None:
+        # Installed under npm's directory by an ordinary dependency, not shipped in npm's bundle.
+        self.lockfile["packages"][self.BUNDLED] = {}
+        self.assert_not_bundled(self.BUNDLED)
+
+    def test_copy_under_a_bundler_the_lockfile_does_not_describe_fails(self) -> None:
+        del self.lockfile["packages"]["node_modules/npm"]
+        self.assert_not_bundled(self.BUNDLED)
+
+    def test_copy_bundled_by_the_project_itself_fails(self) -> None:
+        self.add_copy("node_modules/picomatch", inBundle=True)
+        self.assert_not_bundled("node_modules/picomatch")
+
+    def test_the_bundlers_own_copy_fails(self) -> None:
+        self.add_copy("node_modules/npm")
+        self.assert_not_bundled("node_modules/npm")
+
+    def test_copy_missing_from_lockfile_fails(self) -> None:
+        del self.lockfile["packages"][self.BUNDLED]
+        self.assert_not_bundled(self.BUNDLED)
+
+    def test_report_without_nodes_fails(self) -> None:
+        del self.report["vulnerabilities"]["picomatch"]["nodes"]
+        self.assert_not_bundled("(npm audit listed no copies)")
+
+    def test_only_the_packages_the_entry_covers_are_checked(self) -> None:
+        # fdir's copy is outside the bundle, but the entry covers the advisory only in picomatch.
+        self.add_advisory("fdir", ALLOWED, "high")
+        self.allowlist = {"allowlist": [entry(bundled_in="npm", package="picomatch")]}
+        code, stderr = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIn(f"FAIL [not-allowlisted]: {ALLOWED} (high, fdir) is not allowlisted", stderr)
+        self.assertNotIn("not-bundled", stderr)
+
+    def test_with_dev_only_both_are_checked(self) -> None:
+        self.allowlist = {"allowlist": [entry(bundled_in="npm", dev_only=True)]}
+        self.lockfile["packages"][self.BUNDLED] = {"inBundle": True, "dev": True}
+        self.assertEqual(self.run_main(), (0, ""))
+        self.assertIn("allowlisted (dev-only, bundled in npm, checked)", self.stdout)
+        self.lockfile["packages"][self.BUNDLED] = {"inBundle": True}
+        self.assertEqual(self.run_main()[0], 1)
+
+    def test_missing_lockfile_is_refused(self) -> None:
+        self.lockfile = None
+        code, stderr = self.run_main()
+        self.assertEqual(code, 2)
+        self.assertIn("to tell which copies are bundled in another package", stderr)
 
 
 class ReportTests(CheckTestCase):

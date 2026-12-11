@@ -29,6 +29,8 @@ whatever reads the output can match on, rather than on the wording of why:
   lockfile does not mark ``dev``, so it ships;
 - ``not-dev-only``: a ``dev_only`` entry whose advisory reaches a copy the lockfile does not mark
   ``dev``;
+- ``not-bundled``: a ``bundled_in`` entry whose advisory reaches a copy that is not bundled inside
+  the package it names;
 - with ``--strict``, an entry due for review: ``expired``, past its ``expires`` date, or
   ``no-longer-reported``, covering an advisory, or a package, that is no longer reported.
 
@@ -69,16 +71,23 @@ The allowlist is a JSON object whose ``allowlist`` list holds one entry per advi
 
     {"id": "GHSA-xxxx-xxxx-xxxx", "expires": "YYYY-MM-DD",
      "reason": "why it does not affect us", "tracking": "URL of the upstream fix or issue",
-     "dev_only": true, "package": "name" or ["name", ...]}
+     "dev_only": true, "bundled_in": "name", "package": "name" or ["name", ...]}
 
 An entry covers its advisory, wherever it appears in the dependency tree, through the end of its
 ``expires`` day (UTC). ``expires`` is required and at most 367 days after the day the check runs, so
-every exception is reviewed at least yearly. ``dev_only`` and ``package`` are optional:
+every exception is reviewed at least yearly. ``dev_only``, ``bundled_in`` and ``package`` are
+optional:
 
 - ``dev_only`` (default false): the entry covers its advisory only while every vulnerable copy npm
   audit reports is a devDependency-only node in the lockfile (``"dev": true``; a ``devOptional``
   node can install in production, so it does not count). Set it on any entry whose reason is that
   the advisory does not ship, so that reason is checked rather than assumed.
+- ``bundled_in``: a package name; the entry covers its advisory only while every vulnerable copy
+  npm audit reports is one of that package's bundled dependencies: marked ``"inBundle": true`` in
+  the lockfile, and nested, through bundled packages only, in a copy of that package (the
+  package's own copy does not count). Set it on any entry whose reason is that the copy ships
+  inside another package (npm's own, say) and never runs, so that a copy anywhere else, such as a
+  later direct dependency on the same package, is not covered by that reason.
 - ``package``: a package name, or a list of them; the entry covers its advisory only in those
   packages, for an advisory reported in more than one. Each one named must still be reported, or
   the entry is due for review.
@@ -118,16 +127,19 @@ LEVELS = SEVERITIES[1:]
 GHSA_ID = re.compile(r"GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}")
 GHSA_URL = re.compile(r"https://github\.com/advisories/(" + GHSA_ID.pattern + r")")
 ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+# A lockfile path nested in another package's: that package's path, then the nested one's name.
+NESTED_PATH = re.compile(r"(.+)/node_modules/(?:@[^/]+/)?[^/]+")
 MAX_EXPIRY_DAYS = 367
 # An entry expiring within this many days warns on every run, before the weekly run fails on it.
 DUE_SOON_DAYS = 7
 ENTRY_REQUIRED = frozenset({"id", "expires", "reason", "tracking"})
-ENTRY_OPTIONAL = frozenset({"dev_only", "package", "directory"})
+ENTRY_OPTIONAL = frozenset({"dev_only", "bundled_in", "package", "directory"})
 THRESHOLD_KEYS = frozenset({"level", "prod_level"})
 # The category each failure is printed under ("FAIL [expired]: ..."): stable names, for whatever
 # reads the output (CI's issue for a failed weekly run, say) to tell the kinds apart by.
 NOT_ALLOWLISTED = "not-allowlisted"
 NOT_DEV_ONLY = "not-dev-only"
+NOT_BUNDLED = "not-bundled"
 EXPIRED = "expired"
 NO_LONGER_REPORTED = "no-longer-reported"
 REVIEW_TITLE = "npm audit allowlist entry due for review"
@@ -184,6 +196,8 @@ class Entry:
     packages: frozenset[str] | None = None
     # Which of the file's entries with this ID it is, counting from 0, to find its line.
     ordinal: int = 0
+    # The package whose bundle every copy it covers must ship in; None for any copy.
+    bundled_in: str | None = None
 
 
 @dataclass
@@ -315,6 +329,12 @@ def load_allowlist(path: Path, today: datetime.date, directory: str | None, requ
         dev_only = raw.get("dev_only", False)
         if not isinstance(dev_only, bool):
             raise Refusal(f"{where}: dev_only must be true or false: {dev_only!r}")
+        bundled_in = raw.get("bundled_in")
+        # Not null either: that would read as "any copy", which is what leaving the key out means.
+        if "bundled_in" in raw and not (
+            isinstance(bundled_in, str) and bundled_in and bundled_in == bundled_in.strip()
+        ):
+            raise Refusal(f"{where}: bundled_in must be a package name, without surrounding spaces: {bundled_in!r}")
         packages = read_packages(raw["package"], where) if "package" in raw else None
         entry_directory = raw.get("directory")
         if shared:
@@ -334,14 +354,13 @@ def load_allowlist(path: Path, today: datetime.date, directory: str | None, requ
         if directory is None or (shared and entry_directory != directory):
             continue
         allowlist.entries[raw["id"]] = Entry(
-            raw["id"], expires, raw["reason"], raw["tracking"], dev_only, packages, ordinal
+            raw["id"], expires, raw["reason"], raw["tracking"], dev_only, packages, ordinal, bundled_in
         )
     return allowlist
 
 
-def load_lockfile(path: Path) -> dict[str, dict]:
+def load_lockfile(path: Path, why: str) -> dict[str, dict]:
     """Return the lockfile's ``packages`` map (lockfileVersion 2 or 3), keyed by node_modules path."""
-    why = "to tell dev-only copies from production ones"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
@@ -497,6 +516,35 @@ def production_copies(nodes: set[str], lock_packages: dict[str, dict]) -> list[s
     )
 
 
+def bundling_package(node: str, lock_packages: dict[str, dict]) -> str | None:
+    """Return the name of the package whose bundle the copy at ``node`` ships in, or None if none.
+
+    A bundled copy is marked ``inBundle``, and so is every package between it and the copy that
+    bundles it, which is the nearest one up its path that is not.
+    """
+    path = node
+    while isinstance(lock_packages.get(path), dict) and lock_packages[path].get("inBundle") is True:
+        nested = NESTED_PATH.fullmatch(path)
+        parent = lock_packages.get(nested.group(1)) if nested else None
+        if not isinstance(parent, dict):
+            # Bundled by the project itself (top level), or by a copy the lockfile does not describe.
+            return None
+        if parent.get("inBundle") is not True:
+            # An aliased copy names its real package; any other is named by its path.
+            name = parent.get("name")
+            return name if isinstance(name, str) and name else nested.group(1).rsplit("node_modules/", 1)[-1]
+        path = nested.group(1)
+    return None
+
+
+def unbundled_copies(nodes: set[str], bundler: str, lock_packages: dict[str, dict]) -> list[str]:
+    """Return the copies that do not ship in the bundle of a copy of ``bundler``."""
+    if not nodes:
+        # Nothing to check against, so nothing proves the advisory stays in the bundle.
+        return ["(npm audit listed no copies)"]
+    return sorted(node for node in nodes if bundling_package(node, lock_packages) != bundler)
+
+
 @dataclass
 class Result:
     lines: list[str] = field(default_factory=list)
@@ -518,7 +566,8 @@ def check(
 ) -> Result:
     """Check the advisories against the entries.
 
-    ``lock_packages`` is required if any entry is dev_only, or ``prod_level`` is below ``level``.
+    ``lock_packages`` is required if any entry is dev_only or bundled_in, or ``prod_level`` is below
+    ``level``.
     """
     result = Result()
     lock = lock_packages or {}
@@ -575,7 +624,23 @@ def check(
                     )
                 )
                 continue
-        scope = " (dev-only, checked)" if entry.dev_only else ""
+        if entry.bundled_in is not None:
+            outside = unbundled_copies(set().union(*covered.values()), entry.bundled_in, lock)
+            if outside:
+                result.failures.append(
+                    (
+                        NOT_BUNDLED,
+                        (
+                            f"{advisory.id}: allowlisted as bundled in {entry.bundled_in}, but not bundled in it "
+                            f"in the lockfile: {', '.join(outside)}"
+                        ),
+                    )
+                )
+                continue
+        checked = (["dev-only"] if entry.dev_only else []) + (
+            [f"bundled in {entry.bundled_in}"] if entry.bundled_in is not None else []
+        )
+        scope = f" ({', '.join(checked)}, checked)" if checked else ""
         where = f" in {', '.join(sorted(entry.packages))}" if entry.packages else ""
         result.lines.append(
             f"         allowlisted{where}{scope} until {entry.expires}: {entry.reason} ({entry.tracking})"
@@ -707,8 +772,13 @@ def audit(args: argparse.Namespace, today: datetime.date, directory: Path, name:
     # A production level above the overall one would never apply, so the lower of the two counts.
     prod_level = min(args.prod_level or allowlist.prod_level or level, level, key=rank)
     lock_packages = None
+    needs = []
     if rank(prod_level) < rank(level) or any(entry.dev_only for entry in allowlist.entries.values()):
-        lock_packages = load_lockfile(directory / LOCKFILE_NAME)
+        needs.append("to tell dev-only copies from production ones")
+    if any(entry.bundled_in is not None for entry in allowlist.entries.values()):
+        needs.append("to tell which copies are bundled in another package")
+    if needs:
+        lock_packages = load_lockfile(directory / LOCKFILE_NAME, " and ".join(needs))
     if args.report:
         try:
             text = args.report.read_text(encoding="utf-8")

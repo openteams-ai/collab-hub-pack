@@ -202,7 +202,7 @@ services:
   # An OCI registry Cogs are published to and installed from at level 2 (`make cog-publish`, `make
   # cog-install`): the catalog indexes it as a static source, and a worker pulls from it over plain HTTP.
   registry:
-    image: registry:2.8.3
+    image: registry:3.1.0
     profiles: ["registry"]
     ports:
       - "127.0.0.1:5050:5000"

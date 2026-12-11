@@ -345,13 +345,16 @@ class SharePointClient:
         except SharePointUpstreamError as exc:
             if not fall_back:
                 raise
-            # A 4xx other than throttling or a timeout is unlikely to pass on
-            # its own (a tenant rejecting ``sortProperties``, say), which would
-            # quietly disable the merge for every broad search. Failing those
-            # searches instead would not help the caller, so it is logged as
-            # an error for operators rather than as a passing skip.
+            # A 4xx other than throttling, a timeout or an expired token is
+            # unlikely to pass on its own (a tenant rejecting ``sortProperties``,
+            # say), which would quietly disable the merge for every broad search.
+            # Failing those searches instead would not help the caller, so it is
+            # logged as an error for operators rather than as a passing skip. A
+            # 401 most likely means the token expired between the two calls:
+            # the next search reads a renewed token from the broker, and a
+            # revoked one fails that search's first call, never silently.
             status_code = exc.status_code
-            rejected = status_code is not None and 400 <= status_code < 500 and status_code not in (408, 429)
+            rejected = status_code is not None and 400 <= status_code < 500 and status_code not in (401, 408, 429)
             logger.log(
                 logging.ERROR if rejected else logging.WARNING,
                 "%s status=%s error_type=%s",

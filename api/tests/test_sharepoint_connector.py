@@ -784,7 +784,9 @@ async def test_sharepoint_modified_sort_incomplete_set_merges_graph_newest_first
         ("throttled", "sharepoint_newest_first_search_skipped", "WARNING"),
         ("server_error", "sharepoint_newest_first_search_skipped", "WARNING"),
         ("transport", "sharepoint_newest_first_search_skipped", "WARNING"),
+        ("expired_token", "sharepoint_newest_first_search_skipped", "WARNING"),
         ("rejected", "sharepoint_newest_first_search_rejected", "ERROR"),
+        ("forbidden", "sharepoint_newest_first_search_rejected", "ERROR"),
     ],
 )
 async def test_sharepoint_modified_sort_falls_back_when_newest_first_search_fails(
@@ -808,6 +810,10 @@ async def test_sharepoint_modified_sort_falls_back_when_newest_first_search_fail
                     return _graph_error(503, "Service unavailable")
                 if failure == "rejected":
                     return _graph_error(400, "Sort is not supported")
+                if failure == "expired_token":
+                    return _graph_error(401, "Access token has expired")
+                if failure == "forbidden":
+                    return _graph_error(403, "Access denied")
                 raise httpx.ReadTimeout("timed out", request=request)
             return Response(200, json=_search_response(relevance, total=2345, more=True))
         return _ok_handler(request)

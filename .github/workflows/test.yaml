@@ -119,36 +119,6 @@ jobs:
         working-directory: api
         run: uv run --group test pytest
 
-  ruff:
-    # Its own job so a lint failure reads as a lint failure rather than as a
-    # test failure, and so it never stops the tests from running. It used to be
-    # a step in `Test (Python 3.13)`, which is not a required check, so a ruff
-    # failure blocked nothing.
-    name: Ruff
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
-        with:
-          version-file: .github/uv.toml
-          require-checksums: true
-
-      # ruff targets the floor (target-version in pyproject.toml), so it reports
-      # syntax newer than 3.13 -- such as the unparenthesized `except A, B:`
-      # that only 3.14 accepts -- whichever Python this job runs.
-      - name: ruff check
-        working-directory: api
-        run: uv run --only-group lint ruff check src tests
-
-      # Runs even when `ruff check` fails, so a PR with both lint and format
-      # problems hears about both in one push.
-      - name: ruff format
-        if: ${{ !cancelled() }}
-        working-directory: api
-        run: uv run --only-group lint ruff format --check src tests
-
   admin-ui:
     # The admin panel's own suite. Separate job rather than a step on the
     # Python one: the two share no toolchain, and a Node failure should read as

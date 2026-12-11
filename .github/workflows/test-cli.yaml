@@ -1,10 +1,11 @@
 name: Test CLI
 
-# Runs the collab-hub CLI's tests + ruff (in cli/) on the lowest and highest
-# Python it supports. The CLI is a client of the hub's REST API and imports no
-# hub package, so it needs no service here: the sign-in runs against a stub
-# realm, with a real redirect to the loopback listener. The real realm is
-# exercised by dev-env.yaml at level 3. Fork-safe: no secrets, read-only checkout.
+# Runs the collab-hub CLI's tests (in cli/) on the lowest and highest Python
+# it supports; the prek workflow lints it. The CLI is a client of the hub's
+# REST API and imports no hub package, so it needs no service here: the sign-in
+# runs against a stub realm, with a real redirect to the loopback listener. The
+# real realm is exercised by dev-env.yaml at level 3. Fork-safe: no secrets,
+# read-only checkout.
 
 on:
   push:
@@ -39,10 +40,6 @@ jobs:
         with:
           version-file: .github/uv.toml
           require-checksums: true
-
-      - name: Lint
-        working-directory: cli
-        run: uv run -p ${{ matrix.python }} --with ruff ruff check src tests
 
       - name: Test
         working-directory: cli

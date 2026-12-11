@@ -162,7 +162,8 @@ Tables for people by default; `--json`, which every command but `run connect` ta
 ```sh
 cd cli
 uv run --group test pytest
-uv run --with ruff ruff check src tests
 ```
+
+Ruff lints the CLI through the repo's Git hooks; see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 The sign-in is tested against a stub realm, including a real redirect to the loopback listener. An import-boundary test keeps the CLI from importing `collab_hub_api` or `collab_hub_execution`.

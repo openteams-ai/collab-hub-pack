@@ -2,7 +2,7 @@
 # verbatim from its source, with pixi beside it. It is both the worker pod's image (its init container pulls
 # the Cog's artifact with the package's puller, its container serves the package with pixi) and the Op
 # driver's (the Job overrides the command). Build context is the repo root.
-FROM ghcr.io/prefix-dev/pixi:0.84.1-bookworm-slim AS pixi
+FROM ghcr.io/prefix-dev/pixi:0.86.0-bookworm-slim AS pixi
 # At least 3.14.10: the first 3.14 whose ssl module refuses the compromised
 # eMudhra intermediates whatever trust store it is handed (#285).
 FROM python:3.14.10-slim

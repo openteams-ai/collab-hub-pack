@@ -35,7 +35,7 @@ jobs:
       # from PyPI or a mirror. Put the version the repo pins on PATH first.
       # No cache: prek points uv at its own cache, which prek-action saves.
       - name: Install uv
-        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version-file: .github/uv.toml
           require-checksums: true
@@ -45,7 +45,7 @@ jobs:
       # table and verifies the download against it, so prek's version moves
       # only when Dependabot bumps the action. PREK_UV_SOURCE=none makes prek
       # fail rather than download a uv if it ever skips the one above.
-      - uses: j178/prek-action@7b101f8338a08d2bd6fdb3625e4e7692428763a3 # v3.1.1
+      - uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
         with:
           prek-version: latest-known
         env:

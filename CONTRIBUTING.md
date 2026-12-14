@@ -74,7 +74,8 @@ fnm read it by default, mise only with
 `idiomatic_version_file_enable_tools = ["node"]`. Where every dependency
 version lives, what updates it, how to bump the ones Dependabot can't, and
 what the `Version consistency` check (`make -C dev versions`) enforces is in
-[`docs/dependency-versions.md`](docs/dependency-versions.md).
+[`docs/dependency-versions.md`](docs/dependency-versions.md). Dependabot's
+version updates are paused for now (see that page).
 
 The admin panel is a Vite and React app in [`api/admin-ui/`](api/admin-ui/)
 with its own Vitest suite:

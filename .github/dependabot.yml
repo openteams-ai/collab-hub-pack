@@ -1,3 +1,14 @@
+# Version updates are paused while development is frozen: every entry sets
+# open-pull-requests-limit: 0, so Dependabot opens no version update PRs.
+# Security updates have their own limit and still open, where the repository
+# has them on (only the uv, npm and github-actions ecosystems get them; images
+# and hooks get no updates at all while paused). To resume, remove each
+# entry's open-pull-requests-limit: 0 line and this paragraph through the `#`
+# line after it, then the pause note and caveat in docs/dependency-versions.md
+# and the pause sentence in CONTRIBUTING.md. Like any change to this file,
+# merging that runs Dependabot at once. The rest of this file describes
+# Dependabot as it runs once resumed.
+#
 # Dependabot covers more than the manifests it finds by default (/api and
 # /api/admin-ui): the uv lockfiles and the E2E image's hashed
 # requirements.txt, both npm projects, the images in the Dockerfiles and the
@@ -37,6 +48,7 @@ updates:
       - /scripts/cog-execution-e2e
     schedule:
       interval: monthly
+    open-pull-requests-limit: 0  # Paused (see the header): remove to resume.
     cooldown:
       default-days: 3
     commit-message:
@@ -52,6 +64,7 @@ updates:
       - /scripts/release/semantic-release
     schedule:
       interval: monthly
+    open-pull-requests-limit: 0  # Paused (see the header): remove to resume.
     cooldown:
       default-days: 3
     commit-message:
@@ -71,6 +84,7 @@ updates:
       - /scripts/cog-serve-e2e
     schedule:
       interval: monthly
+    open-pull-requests-limit: 0  # Paused (see the header): remove to resume.
     # 0, not 3. Dependabot can date only Docker Hub tags, and even those PRs
     # warned "Cooldown could not be applied" (#378); ghcr.io and quay.io images
     # never get a date. At 0 it doesn't try, so it doesn't warn. To restore 3,
@@ -122,6 +136,7 @@ updates:
       - /.github
     schedule:
       interval: monthly
+    open-pull-requests-limit: 0  # Paused (see the header): remove to resume.
     # 0, not 3, as for the docker entry above.
     cooldown:
       default-days: 0
@@ -151,6 +166,7 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    open-pull-requests-limit: 0  # Paused (see the header): remove to resume.
     cooldown:
       default-days: 3
     commit-message:
@@ -167,6 +183,7 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    open-pull-requests-limit: 0  # Paused (see the header): remove to resume.
     cooldown:
       default-days: 3
     commit-message:

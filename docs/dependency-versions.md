@@ -3,6 +3,15 @@
 For contributors who bump a dependency, review a Dependabot PR, or wonder why
 CI pins what it pins.
 
+**Dependabot version updates are paused** while development is frozen: every
+entry in `.github/dependabot.yml` sets `open-pull-requests-limit: 0`, so no
+version update PR opens, though security updates still do for the `uv`, `npm`
+and `github-actions` entries. To resume, remove each entry's
+`open-pull-requests-limit: 0` line and the pause paragraph in its header, then
+this note, the pause caveat below and the pause sentence in
+[`CONTRIBUTING.md`](../CONTRIBUTING.md); merging that runs Dependabot at once.
+The rest of this page describes Dependabot as it runs once resumed.
+
 ## The rule
 
 Every version has exactly one home, or a CI check that proves its copies
@@ -534,6 +543,16 @@ change both together.
 
 ## Known caveats
 
+- **While version updates are paused, nothing Dependabot owns moves.** Copies
+  left to converge through its PRs stay where they are, and the yearly Node
+  bound and its reminder issue have no effect until it's resumed. The
+  reminder still opens its issue each 31 October: leave the bound alone while
+  paused (or move it only with a hand bump of the image's Node), since moving
+  it twice without a Node PR fails `versions.py check`, which still guards
+  everything it checks. Security updates
+  reach only the `uv`, `npm` and `github-actions` entries: images and hooks
+  get none, not even digest refreshes, so patch a base image by hand when it
+  needs a fix ([An image by hand](#an-image-by-hand)).
 - **Cooldown never delays security updates.** It applies to version updates
   only.
 - **Container images get no cooldown.** Dependabot can date only Docker Hub

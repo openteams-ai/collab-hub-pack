@@ -148,16 +148,15 @@ which fails on any advisory at or above the project's level that
 [`scripts/security/npm-audit-exceptions.json`](scripts/security/npm-audit-exceptions.json)
 doesn't list. That file's `projects` names every npm project and its level,
 and CI fails unless they match the committed `package-lock.json` files, so a
-new npm project needs an entry there, and a `.node-version` beside its
-lockfile. Every exception expires, at most 367 days out. An entry that expires
-within 7 days warns on every run. One that has expired, or whose advisory (or
-a package it names) is no longer reported, warns on PRs and pushes and fails
-the weekly run (and a manual one), so it is reviewed or removed. A failed
-weekly run opens an issue titled "Weekly npm audit failed", with the date,
-labeled `security` and assigned to the weekly run's owner, @CAM-Gerlach; while
-that issue is open, each later failure comments on it instead. It lists what
-the check reported and how to fix it, and is closed by the PR that fixes it,
-or by hand. A manual run of the
+new npm project needs an entry there. Every exception expires, at most 367
+days out. An entry that expires within 7 days warns on every run. One that has
+expired, or whose advisory (or a package it names) is no longer reported,
+warns on PRs and pushes and fails the weekly run (and a manual one), so it is
+reviewed or removed. A failed weekly run opens an issue titled "Weekly npm
+audit failed", with the date, labeled `security` and assigned to the weekly
+run's owner, @CAM-Gerlach; while that issue is open, each later failure
+comments on it instead. It lists what the check reported and how to fix it,
+and is closed by the PR that fixes it, or by hand. A manual run of the
 [workflow](https://github.com/openteams-ai/collab-hub-pack/actions/workflows/security-npm.yaml)
 confirms the fix. The check pins the npm settings that decide what is
 audited, so neither an `.npmrc` nor the environment (`NODE_ENV=production`,

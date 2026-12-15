@@ -39,10 +39,11 @@ A virtual environment uv created on a managed Python follows the upgrade on
 its own. One on a system Python (Homebrew, python.org, a distro), or created
 before uv could upgrade, keeps the interpreter it was made with, and
 `uv python upgrade` leaves a system Python alone. If `python -V` reports an
-older version, recreate the environment on a uv-managed build:
+older version, recreate the environment on a uv-managed build of the minor
+`api/.python-version` names:
 
 ```sh
-uv venv --directory api --clear --managed-python --python 3.14
+uv venv --directory api --clear --managed-python
 ```
 
 Then:
@@ -64,12 +65,17 @@ The Cog packages ([`cogs/`](cogs/), [`dev/cogs/`](dev/cogs/) and the
 releases trust the same compromised CA chain. Update via `pixi self-update` or
 the package manager you installed it with.
 
-The tool versions CI installs each live in one file, so a bump is a one-line
-change: uv in [`.github/uv.toml`](.github/uv.toml), pixi in
-[`.github/pixi-version`](.github/pixi-version), and Node in the `.node-version`
-beside each package that needs it ([`api/admin-ui/`](api/admin-ui/) and
-[`scripts/release/semantic-release/`](scripts/release/semantic-release/)).
-Dependabot bumps action and image versions, not these.
+CI installs the uv, Node and pixi that [`api/Dockerfile`](api/Dockerfile)
+ships and its Python minor (uv's newest managed patch), so a Dependabot bump of
+the image moves CI with it. It tests the API, CLI and worker on that minor and
+at their `requires-python` floor, and execution on the image's minor only. For
+local Node work, `api/admin-ui/.nvmrc` names the image's Node major; nvm and
+fnm read it by default, mise only with
+`idiomatic_version_file_enable_tools = ["node"]`. Where every dependency
+version lives, what updates it, how to bump the ones Dependabot can't, and
+what the `Version consistency` check (`make -C dev versions`) enforces is in
+[`docs/dependency-versions.md`](docs/dependency-versions.md). Dependabot's
+version updates are paused for now (see that page).
 
 The admin panel is a Vite and React app in [`api/admin-ui/`](api/admin-ui/)
 with its own Vitest suite:
@@ -81,11 +87,11 @@ npm test                    # run the Vitest suite
 npm run typecheck           # tsc, as CI runs it
 ```
 
-The API supports **Python 3.13 and later**. `api/.python-version` pins 3.14,
-the version the image runs, and CI runs the suite on 3.13 as well
-(`Test (Python 3.13)`). To reproduce that job, prefix the commands with
-`UV_PYTHON=3.13`. Keep code valid on 3.13: ruff targets `py313` and reports
-newer syntax.
+The API supports **Python 3.13 and later**. `api/.python-version` names the
+Python minor the image runs, and CI runs the suite on 3.13 as well
+(`Test (Python 3.13)`, the floor of `requires-python`). To reproduce that
+job, prefix the commands with `UV_PYTHON=3.13`. Keep code valid on 3.13: Ruff
+takes its target from `requires-python` and reports newer syntax.
 
 Running the API by hand needs **all three** dev-auth switches —
 `FRAMES_UNSAFE_AUTH_ENABLED=true`, `DEV_AUTH_ENABLED=true` and
@@ -143,8 +149,9 @@ and explain any that do not apply.
 
 - Open an issue first for anything non-trivial, and link it from the PR with a
   closing keyword (`Fixes #123`).
-- CI (`lint`, `test`, including the `admin-ui` job, and `prek`) must pass. Add tests with your change: unit tests for new
-  functionality, regression tests for bug fixes.
+- CI (`lint`, `test`, including the `admin-ui` job, `prek` and
+  `Version consistency`) must pass. Add tests with your change: unit tests for
+  new functionality, regression tests for bug fixes.
 - A [code owner](.github/CODEOWNERS) must approve before merge. Take PRs out of
   draft before requesting code-owner review.
 - User-facing UI changes include useful before/after screenshots.

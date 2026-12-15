@@ -1,0 +1,84 @@
+name: Node LTS reminder
+
+# The docker entry in .github/dependabot.yml holds the next Node major back
+# with a `node` ignore of `>= N`, so each major arrives once a year, right
+# after it becomes LTS in the second half of October. Nothing in Dependabot
+# moves that bound, and a missed edit fails nothing: the image would just stay
+# on the old major. So this opens an issue on 31 October when the bound is
+# due. `scripts/versions.py node-lts-due` decides; the rule is shared with
+# apollo-desktop (docs/dependency-versions.md).
+#
+# Deliberately not a check in versions.yaml: a date rule must never fail an
+# open PR. And an issue rather than a failed run, because GitHub emails a
+# scheduled run's failure only to whoever last edited the cron line. A run
+# fails only when the reader can't answer (a malformed dependabot.yml).
+#
+# GitHub disables scheduled workflows in a public repository after 60 days
+# without activity. This repository is active, so that isn't expected, but if
+# it ever happens, re-enable the workflow from the Actions tab.
+
+on:
+  schedule:
+    - cron: "17 6 31 10 *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  remind:
+    name: Node LTS reminder
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: due
+        name: Is the yearly Node LTS bound due?
+        run: |
+          set +e
+          out=$(python3 scripts/versions.py node-lts-due)
+          rc=$?
+          set -e
+          printf '%s\n' "$out"
+          # 2 means the reader could not answer: fail the run.
+          if [ "$rc" -gt 1 ]; then exit "$rc"; fi
+          if [ "$rc" -eq 1 ]; then
+            major=${out#Node }; major=${major%% *}
+            # Exit 1 from a crash, not a due bound, must not open an issue.
+            case "$major" in
+              '' | *[!0-9]*) echo "::error::unexpected node-lts-due output"; exit 1 ;;
+            esac
+            echo "due=true" >> "$GITHUB_OUTPUT"
+            echo "major=${major}" >> "$GITHUB_OUTPUT"
+          else
+            echo "due=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open the reminder issue
+        if: steps.due.outputs.due == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MAJOR: ${{ steps.due.outputs.major }}
+        run: |
+          title="Node ${MAJOR} is LTS: move the Dependabot ignore before 1 November"
+          # An assignment, not an `if` condition, so a failed search stops the
+          # step (bash -e) instead of reading as "none open". (`set -o pipefail`
+          # does not help inside an `if` condition.)
+          open=$(gh issue list --state open --search "in:title \"${title}\"" --json number --jq '.[0].number // empty')
+          if [ -n "$open" ]; then
+            echo "Already open: #${open} ${title}"; exit 0
+          fi
+          next=$((MAJOR + 1))
+          body=$(cat <<EOF
+          Node ${MAJOR} becomes LTS in the second half of October. Once its LTS date has passed, move the \`node\` ignore on the docker entry in \`.github/dependabot.yml\` to \`versions: [">= ${next}"]\`.
+
+          In the Node ${MAJOR} PR that follows, set \`api/admin-ui/.nvmrc\` to \`${MAJOR}\`: \`scripts/versions.py check\` fails that PR until the file holds the Dockerfile's Node major.
+
+          Merging the edit runs Dependabot at once, so the major's PR opens right away. Check that the major's LTS date (nodejs/Release \`schedule.json\`) has passed before merging.
+          EOF
+          )
+          gh issue create --title "${title}" --body "${body}"

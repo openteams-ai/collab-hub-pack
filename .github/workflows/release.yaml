@@ -24,6 +24,12 @@ concurrency:
   group: release-chart-${{ github.ref }}
   cancel-in-progress: false
 
+# uv uses only uv-managed CPython builds here, never the runner's system
+# Python: a system 3.14 (ubuntu-26.04 ships 3.14.4) would satisfy a 3.14
+# request without CPython's ssl eMudhra denylist (#285).
+env:
+  UV_PYTHON_PREFERENCE: only-managed
+
 jobs:
   release:
     name: Release collab-hub
@@ -36,7 +42,12 @@ jobs:
       CHART_NAME: collab-hub
       CHART_REGISTRY: oci://ghcr.io/${{ github.repository_owner }}/charts
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: uv
 
       - name: Read chart metadata
         id: chart
@@ -66,6 +77,15 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Install uv
+        if: steps.exists.outputs.exists == 'false'
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: ${{ steps.versions.outputs.uv }}
+          require-checksums: true
+          # A job that can write releases and packages doesn't share a cache.
+          enable-cache: false
+
       - name: Pin the image tag to the release sha
         if: steps.exists.outputs.exists == 'false'
         shell: bash
@@ -76,8 +96,8 @@ jobs:
           # A one-line edit rather than a YAML round-trip, so the rest of the
           # file ships exactly as written; the parse afterwards proves it hit
           # api.deployment.image.tag and nothing else.
-          python3 -m pip install --quiet pyyaml
-          python3 - "${CHART_PATH}/values.yaml" "sha-${GITHUB_SHA::7}" <<'EOF'
+          # PyYAML from the API's lockfile (api/uv.lock), not the newest on PyPI.
+          uv run --project api --frozen python - "${CHART_PATH}/values.yaml" "sha-${GITHUB_SHA::7}" <<'EOF'
           import re, sys, yaml
           path, tag = sys.argv[1:]
           text = open(path).read()

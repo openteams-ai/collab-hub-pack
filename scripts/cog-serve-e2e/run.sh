@@ -30,6 +30,11 @@ set -euo pipefail
 BACKING="${1:-distribution}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
+# Third-party images, pinned in compose.images.yaml, which Dependabot keeps current.
+. "$HERE/images.sh"
+HTTPD_IMAGE="$(image_for httpd)"
+REGISTRY_IMAGE="$(image_for registry)"
+CADDY_IMAGE="$(image_for caddy)"
 BACKING_PORT="${BACKING_PORT:-5081}"
 HUB_PORT="${HUB_PORT:-8081}"
 # Under the repository so the client container can bind-mount it.
@@ -79,14 +84,14 @@ docker network create "$NETWORK" >/dev/null
 
 echo "== start the backing registry ($BACKING), private: only $BACKING_USER may read it"
 mkdir -p "$WORK/auth" "$WORK/bundle" "$WORK/plain"
-docker run --rm httpd:2.4-alpine htpasswd -Bbn "$BACKING_USER" "$BACKING_PASSWORD" > "$WORK/auth/htpasswd"
+docker run --rm "$HTTPD_IMAGE" htpasswd -Bbn "$BACKING_USER" "$BACKING_PASSWORD" > "$WORK/auth/htpasswd"
 case "$BACKING" in
   distribution)
     docker run -d --name "$CONTAINER" --network "$NETWORK" --network-alias backing.test \
       -p "$BACKING_PORT:5000" -v "$WORK/auth:/auth:ro" \
       -e REGISTRY_AUTH=htpasswd -e REGISTRY_AUTH_HTPASSWD_REALM=backing \
       -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd \
-      registry:2.8.3 >/dev/null
+      "$REGISTRY_IMAGE" >/dev/null
     ;;
   zot)
     cat > "$WORK/auth/zot.json" <<JSON
@@ -96,9 +101,10 @@ case "$BACKING" in
  "log": {"level": "warn"}}
 JSON
     case "$(uname -m)" in arm64|aarch64) arch=arm64 ;; *) arch=amd64 ;; esac
+    zot_image="$(image_for "zot-$arch")"
     docker run -d --name "$CONTAINER" --network "$NETWORK" --network-alias backing.test \
       -p "$BACKING_PORT:5000" -v "$WORK/auth:/auth:ro" \
-      "ghcr.io/project-zot/zot-linux-$arch:v2.1.2" serve /auth/zot.json >/dev/null
+      "$zot_image" serve /auth/zot.json >/dev/null
     ;;
   *) die "unknown backing registry '$BACKING' (distribution|zot)" ;;
 esac
@@ -142,7 +148,7 @@ HUB_PID=$!
 
 echo "== put the Hub behind TLS at https://$HUB_REGISTRY"
 docker run -d --name "$PROXY" --network "$NETWORK" --network-alias "$HUB_REGISTRY" \
-  --add-host host.docker.internal:host-gateway caddy:2.10-alpine \
+  --add-host host.docker.internal:host-gateway "$CADDY_IMAGE" \
   caddy reverse-proxy --from "$HUB_REGISTRY" --to "host.docker.internal:$HUB_PORT" --internal-certs >/dev/null
 for _ in $(seq 1 60); do
   docker cp "$PROXY:/data/caddy/pki/authorities/local/root.crt" "$WORK/hub-ca.crt" >/dev/null 2>&1 && break

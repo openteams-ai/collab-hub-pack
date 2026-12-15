@@ -12,6 +12,10 @@ on:
       # The description check's tests run against the real template.
       - ".github/pull_request_template.md"
       - ".github/workflows/pr-message-tests.yml"
+      # The tool-versions action and the file it reads this job's Python from.
+      - "scripts/versions.py"
+      - ".github/actions/tool-versions/**"
+      - "api/Dockerfile"
   push:
     branches: [main]
     paths:
@@ -23,6 +27,9 @@ on:
       - "scripts/test_check_pr_title.py"
       - ".github/pull_request_template.md"
       - ".github/workflows/pr-message-tests.yml"
+      - "scripts/versions.py"
+      - ".github/actions/tool-versions/**"
+      - "api/Dockerfile"
   merge_group: {}
 
 permissions:
@@ -35,14 +42,17 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: python_minor
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          # Resolve the newest 3.14.x instead of whatever the runner image
-          # pre-cached: CPython's eMudhra hardening landed in 3.14.10. Not
-          # 3.12: it is security-only, so its newest releases have no Windows
-          # build.
-          python-version: "3.14"
+          # The hub image's Python minor (api/Dockerfile).
+          python-version: ${{ steps.versions.outputs.python_minor }}
+          # Its eMudhra floor is a patch release (#285), so take the newest
+          # patch, not the runner's cache.
           check-latest: true
       - name: Test PR title and description checks and squash message cleanup
         run: python -m unittest discover -s scripts -p "test_*_pr_*.py"

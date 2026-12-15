@@ -28,12 +28,22 @@ jobs:
           # can't be inverted to "&& 0 || 1": 0 is falsy, so that is always 1.)
           fetch-depth: ${{ github.event_name != 'merge_group' && 1 || 0 }}
           persist-credentials: false
-          sparse-checkout: scripts
+          # The checks, and the tool-versions action with the one file it reads.
+          sparse-checkout: |
+            /scripts/
+            /.github/actions/tool-versions/
+            /api/Dockerfile
+          sparse-checkout-cone-mode: false
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: python_minor
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          # Resolve the newest 3.14.x instead of whatever the runner image
-          # pre-cached: CPython's eMudhra hardening landed in 3.14.10.
-          python-version: "3.14"
+          # The hub image's Python minor (api/Dockerfile).
+          python-version: ${{ steps.versions.outputs.python_minor }}
+          # Its eMudhra floor is a patch release (#285), so take the newest
+          # patch, not the runner's cache.
           check-latest: true
       - name: Check title
         env:
@@ -63,12 +73,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: scripts
+          # The checks, and the tool-versions action with the one file it reads.
+          sparse-checkout: |
+            /scripts/
+            /.github/actions/tool-versions/
+            /api/Dockerfile
+          sparse-checkout-cone-mode: false
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: python_minor
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          # Resolve the newest 3.14.x instead of whatever the runner image
-          # pre-cached: CPython's eMudhra hardening landed in 3.14.10.
-          python-version: "3.14"
+          # The hub image's Python minor (api/Dockerfile).
+          python-version: ${{ steps.versions.outputs.python_minor }}
+          # Its eMudhra floor is a patch release (#285), so take the newest
+          # patch, not the runner's cache.
           check-latest: true
       - name: Check description
         env:

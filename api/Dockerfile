@@ -1,11 +1,22 @@
+# Each base is pinned by tag and by the digest of its multi-arch index. Dependabot moves the two
+# together, so a build always gets exactly the image the last bump reviewed, and an image
+# republished under the same tag (a ca-certificates fix, say) normally arrives as a digest-only PR
+# rather than silently on the next rebuild.
+#
 # At least 3.14.10: the first 3.14 whose ssl module refuses the compromised eMudhra intermediates
 # whatever trust store it is handed (#285).
-FROM python:3.14.10-slim-trixie AS python
-FROM ghcr.io/astral-sh/uv:0.13.11 AS uv
-FROM node:26.13.1-bookworm-slim AS node
+FROM python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS python
+# CI installs this uv too (scripts/versions.py), through setup-uv with require-checksums, which
+# accepts only a checksum bundled in its own pinned release. Before merging a uv bump, check that
+# the pinned setup-uv lists the new version in its src/download/checksum/known-checksums.json; if
+# not, bump setup-uv in the same PR, or every "Install uv" step fails with "No bundled checksum".
+FROM ghcr.io/astral-sh/uv:0.13.11@sha256:1ea230654c80de5037be1cee4885211349a1cbae3606d4d69c9bd975783759e1 AS uv
+# At least 26.12.1: the first Node 26 whose bundled root store drops the compromised eMudhra
+# roots (released 2026-10-21; 22.23.4 and 24.22.1 on the older lines).
+FROM node:26.13.1-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9 AS node
 # At least 0.82.1: the first pixi whose bundled roots exclude the compromised eMudhra chain, which
 # cogs/hermes/pixi.toml requires (requires-pixi).
-FROM ghcr.io/prefix-dev/pixi:0.85.0-bookworm-slim AS pixi
+FROM ghcr.io/prefix-dev/pixi:0.85.0-bookworm-slim@sha256:28ca2b238160f7fc3d693c4711b5c0286dec45e8d78321c7853209cfe6762bee AS pixi
 
 # The admin panel is a built bundle, so it is built here rather than committed.
 # `npm ci --ignore-scripts` installs exactly what package-lock.json pins and

@@ -28,7 +28,12 @@ on:
       - "api/pyproject.toml"
       - "api/uv.lock"
       - "scripts/cog-serve-e2e/**"
+      - "scripts/service_image.sh"
       - ".github/workflows/test-cog-serve-e2e.yaml"
+      # The tool versions the jobs below install (scripts/versions.py).
+      - "scripts/versions.py"
+      - ".github/actions/tool-versions/**"
+      - "api/Dockerfile"
   push:
     branches: [main]
     paths:
@@ -36,7 +41,12 @@ on:
       - "api/src/collab_hub_api/routers/cogs.py"
       - "api/src/collab_hub_api/routers/registry.py"
       - "scripts/cog-serve-e2e/**"
+      - "scripts/service_image.sh"
       - ".github/workflows/test-cog-serve-e2e.yaml"
+      # The tool versions the jobs below install (scripts/versions.py).
+      - "scripts/versions.py"
+      - ".github/actions/tool-versions/**"
+      - "api/Dockerfile"
 
 permissions:
   contents: read
@@ -56,12 +66,17 @@ jobs:
       matrix:
         backing: [distribution, zot]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: uv
 
       - name: Install uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
-          version-file: .github/uv.toml
+          version: ${{ steps.versions.outputs.uv }}
           require-checksums: true
 
       - name: Sync the API environment
@@ -80,12 +95,17 @@ jobs:
     name: OCI conformance (pull, push)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: versions
+        uses: ./.github/actions/tool-versions
+        with:
+          keys: uv
 
       - name: Install uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
-          version-file: .github/uv.toml
+          version: ${{ steps.versions.outputs.uv }}
           require-checksums: true
 
       - name: Sync the API environment
